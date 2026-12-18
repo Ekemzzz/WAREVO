@@ -22,31 +22,6 @@
 -- Deletion has no policy on purpose. The table is the record of what the business
 -- was told; RLS denies deletes to the client, and the service exposes no delete
 -- path. Marking read is the only acknowledgement the UI offers.
---
--- Run after the auth schema exists. Business scoping below reads a claim from the
--- JWT (or a request setting, for server-side jobs); when a memberships table
--- lands, replace `current_business_id()` with a real membership check and nothing
--- else in this file changes.
--- ---------------------------------------------------------------------------
-
--- ---- Business scoping helper ---------------------------------------------
-
-create or replace function public.current_business_id()
-returns text
-language sql
-stable
-as $$
-  select coalesce(
-    nullif(current_setting('app.business_id', true), ''),
-    (auth.jwt() -> 'app_metadata' ->> 'business_id'),
-    (auth.jwt() -> 'user_metadata' ->> 'business_id')
-  );
-$$;
-
-comment on function public.current_business_id() is
-  'The business the current request may read and write alerts for. Null when nobody is acting, which every policy below treats as "nobody sees anything".';
-
--- ---- The table -----------------------------------------------------------
 
 create table if not exists public.notifications (
   id             uuid        primary key default gen_random_uuid(),
