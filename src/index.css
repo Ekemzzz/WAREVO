@@ -1,0 +1,174 @@
+@import "tailwindcss";
+
+/* ---------------------------------------------------------------------------
+   WAREVO visual identity — dark navy & teal (Tailwind CSS v4 @theme)
+   Utilities: bg-base, bg-surface, bg-panel, bg-card, border-edge,
+   text-ink, text-mute, bg-accent, text-accent-soft, bg-teal/10, ...
+--------------------------------------------------------------------------- */
+@theme {
+  --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", sans-serif;
+
+  /* Surfaces */
+  --color-base: #0d1b24; /* app background */
+  --color-surface: #10232d; /* main content area */
+  --color-panel: #142a34; /* sidebar / topbar */
+  --color-card: #19323d; /* cards, tables, menus */
+  --color-edge: #29414b; /* borders and dividers */
+
+  /* Text */
+  --color-ink: #f1f5f9;
+  --color-mute: #94a3b8;
+
+  /* Brand accents */
+  --color-accent: #10b981;
+  --color-accent-strong: #059669;
+  --color-accent-soft: #34d399;
+  --color-teal: #14b8a6;
+  --color-teal-soft: #2dd4bf;
+
+  /* Feedback */
+  --color-success: #22c55e;
+  --color-warning: #f59e0b;
+  --color-danger: #ef4444;
+}
+
+@layer base {
+  /* Plain CSS on purpose: same computed result as `@apply bg-base ...`,
+     but avoids the built-in CSS validator's false "Unknown at rule @apply". */
+  body {
+    background-color: var(--color-base);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--color-accent) 30%, transparent);
+  }
+}
+
+/* Dark, unobtrusive scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-edge) transparent;
+}
+
+/* ---------------------------------------------------------------------------
+   Printing a sales receipt
+   The receipt is the one document a counter actually hands over, so it is the
+   only thing that reaches the paper: everything else on screen is hidden, and
+   the dialog chrome that clips it (fixed overlay, max-height scroll box) is
+   released so a long invoice runs across pages instead of stopping at one
+   screen. Screen styling is untouched — every rule here is print-only.
+--------------------------------------------------------------------------- */
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  body {
+    background: #fff;
+  }
+
+  body * {
+    visibility: hidden;
+  }
+
+  .fixed,
+  .absolute {
+    position: static !important;
+  }
+
+  .overflow-y-auto,
+  .overflow-hidden {
+    overflow: visible !important;
+  }
+
+  [class*='max-h-'] {
+    max-height: none !important;
+  }
+
+  [data-print-receipt],
+  [data-print-receipt] * {
+    visibility: visible;
+  }
+
+  [data-print-receipt] {
+    background: #fff;
+    border: 0;
+    box-shadow: none;
+  }
+
+  /* The navy-on-teal theme prints as a solid block; receipts go out in ink. */
+  [data-print-receipt] * {
+    background-color: transparent !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  [data-print-receipt] table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  [data-print-receipt] [data-print-actions] {
+    display: none !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Printing a report
+   The screen shows one tab at a time with tables cut into pages; paper gets the
+   whole snapshot instead, which is what `[data-print-report]` holds. Everything
+   that is not an ancestor of that document is removed from the layout entirely
+   (not merely hidden), so the report starts at the top of page one instead of
+   after the sidebar it never prints. Browsers without `:has()` fall back to the
+   visibility rules above. Screen styling is untouched.
+--------------------------------------------------------------------------- */
+[data-print-report] {
+  display: none;
+}
+
+@media print {
+  [data-print-report] {
+    display: block;
+  }
+
+  body:has([data-print-report])
+    *:not([data-print-report]):not([data-print-report] *):not(:has([data-print-report])) {
+    display: none !important;
+  }
+
+  [data-print-report],
+  [data-print-report] * {
+    visibility: visible;
+  }
+
+  [data-print-report] [data-print-actions] {
+    display: none !important;
+  }
+
+  [data-print-report] table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  /* A table that runs over a page break repeats its header and never splits a row. */
+  [data-print-report] thead {
+    display: table-header-group;
+  }
+
+  [data-print-report] tr,
+  [data-print-report] section {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  /* The rate bands and category blocks carry meaning in colour; ink-saving greyscale would flatten them. */
+  [data-print-report] {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
