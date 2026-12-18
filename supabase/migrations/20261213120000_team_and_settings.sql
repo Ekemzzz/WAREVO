@@ -95,8 +95,6 @@ comment on function public.current_member_email() is
 -- actually holds an active membership there, and otherwise falls back to the one
 -- business their membership is unambiguous about.
 
-drop function if exists public.current_business_id();
-
 create or replace function public.current_business_id()
 returns text
 language plpgsql
@@ -199,129 +197,6 @@ $$;
 
 comment on function public.role_permissions(text) is
   'Capabilities a role carries on its own. Mirrors ROLE_BUNDLES; a Manager has no settings and no team reach, a Staff member records stock and sales only.';
-
-/**
- * A member's real capabilities: the role bundle, plus grants, minus restrictions,
- * with `workspace.view` impossible to withhold. The same arithmetic as
- * `effectivePermissions()`, and the same reason for deriving it on read: a stored
- * permission list is a stale one the moment a role changes.
- */
-create or replace function public.member_permissions(
-  p_business text default public.current_business_id(),
-  p_user     uuid default public.current_user_id(),
-  p_email    text default public.current_member_email()
-)
-returns text[]
-language plpgsql
-stable
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-  v_row   public.business_members;
-  v_perms text[];
-begin
-  if p_business is null then
-    return '{}'::text[];
-  end if;
-
-  -- A linked row beats an email-only one: the same person invited and then signed
-  -- in must not be read twice with different reach.
-  select * into v_row
-  from public.business_members m
-  where m.business_id = p_business
-    and m.status = 'active'
-    and (m.user_id = p_user or (m.user_id is null and p_email is not null and lower(m.email) = p_email))
-  order by (m.user_id is not null) desc
-  limit 1;
-
-  if not found then
-    -- No active membership: no capabilities at all. Suspended, invited, expired and
-    -- revoked rows hold nothing, which is why `status` is in this query rather than
-    -- filtered out later.
-    return '{}'::text[];
-  end if;
-
-  v_perms := public.role_permissions(v_row.role)
-    || coalesce(v_row.grants, '{}'::text[])
-    || array['workspace.view'];
-
-  select coalesce(array_agg(p), '{}'::text[]) into v_perms
-  from unnest(v_perms) as p
-  where (p <> all coalesce(v_row.restrictions, '{}'::text[]))
-     or p = 'workspace.view';
-
-  return v_perms;
-end;
-$$;
-
-comment on function public.member_permissions(text, uuid, text) is
-  'The capability set of one membership row, derived on read. Empty for a suspended, invited or absent membership.';
-
-create or replace function public.can(p_permission text)
-returns boolean
-language sql
-stable
-security definer
-set search_path = public, pg_temp
-as $$
-  select p_permission = any (public.member_permissions());
-$$;
-
-comment on function public.can(text) is
-  'The one question every policy asks. Answers for the acting session only.';
-
-create or replace function public.holds(p_business text, p_permission text)
-returns boolean
-language sql
-stable
-security definer
-set search_path = public, pg_temp
-as $$
-  select p_permission = any (
-    public.member_permissions(p_business, public.current_user_id(), public.current_member_email())
-  );
-$$;
-
-comment on function public.holds(text, text) is
-  'Same question, asked about a business other than the resolved one — which is what deciding whether you may join a workspace requires.';
-
-/** The actor's role in a workspace, or null when they are not an active member. */
-create or replace function public.member_role(
-  p_business text default public.current_business_id(),
-  p_user     uuid default public.current_user_id(),
-  p_email    text default public.current_member_email()
-)
-returns text
-language sql
-stable
-security definer
-set search_path = public, pg_temp
-as $$
-  select m.role
-  from public.business_members m
-  where m.business_id = p_business
-    and m.status = 'active'
-    and (m.user_id = p_user or (m.user_id is null and p_email is not null and lower(m.email) = p_email))
-  order by (m.user_id is not null) desc
-  limit 1;
-$$;
-
-comment on function public.member_role(text, uuid, text) is
-  'A position, not a capability set. Owner and Administrator hold identical capabilities; this is what still distinguishes them.';
-
-create or replace function public.is_owner_of(p_business text)
-returns boolean
-language sql
-stable
-security definer
-set search_path = public, pg_temp
-as $$
-  select coalesce(public.member_role(p_business) = 'owner', false);
-$$;
-
-comment on function public.is_owner_of(text) is
-  'Owner is deliberately not a permission: it is the account the workspace belongs to, so it is asked for by name wherever deleting something irreversible is the effect.';
 
 -- ---- Workspaces ----------------------------------------------------------
 
@@ -446,6 +321,136 @@ create index if not exists business_members_business_status_idx
 create index if not exists business_members_user_idx
   on public.business_members (user_id)
   where user_id is not null;
+
+-- ---- Membership semantics, read after the table they need ----------------
+--
+-- These five sit below business_members rather than beside role_permissions above:
+-- member_permissions() declares a business_members row variable and member_role()
+-- queries the table, and both are resolved when the function is created, not when it
+-- runs. role_permissions() stays ahead of the table because its CHECK constraints call it.
+
+/**
+ * A member's real capabilities: the role bundle, plus grants, minus restrictions,
+ * with `workspace.view` impossible to withhold. The same arithmetic as
+ * `effectivePermissions()`, and the same reason for deriving it on read: a stored
+ * permission list is a stale one the moment a role changes.
+ */
+create or replace function public.member_permissions(
+  p_business text default public.current_business_id(),
+  p_user     uuid default public.current_user_id(),
+  p_email    text default public.current_member_email()
+)
+returns text[]
+language plpgsql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_row   public.business_members;
+  v_perms text[];
+begin
+  if p_business is null then
+    return '{}'::text[];
+  end if;
+
+  -- A linked row beats an email-only one: the same person invited and then signed
+  -- in must not be read twice with different reach.
+  select * into v_row
+  from public.business_members m
+  where m.business_id = p_business
+    and m.status = 'active'
+    and (m.user_id = p_user or (m.user_id is null and p_email is not null and lower(m.email) = p_email))
+  order by (m.user_id is not null) desc
+  limit 1;
+
+  if not found then
+    -- No active membership: no capabilities at all. Suspended, invited, expired and
+    -- revoked rows hold nothing, which is why `status` is in this query rather than
+    -- filtered out later.
+    return '{}'::text[];
+  end if;
+
+  v_perms := public.role_permissions(v_row.role)
+    || coalesce(v_row.grants, '{}'::text[])
+    || array['workspace.view'];
+
+  select coalesce(array_agg(p), '{}'::text[]) into v_perms
+  from unnest(v_perms) as p
+  where (p <> all (coalesce(v_row.restrictions, '{}'::text[])))
+     or p = 'workspace.view';
+
+  return v_perms;
+end;
+$$;
+
+comment on function public.member_permissions(text, uuid, text) is
+  'The capability set of one membership row, derived on read. Empty for a suspended, invited or absent membership.';
+
+create or replace function public.can(p_permission text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select p_permission = any (public.member_permissions());
+$$;
+
+comment on function public.can(text) is
+  'The one question every policy asks. Answers for the acting session only.';
+
+create or replace function public.holds(p_business text, p_permission text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select p_permission = any (
+    public.member_permissions(p_business, public.current_user_id(), public.current_member_email())
+  );
+$$;
+
+comment on function public.holds(text, text) is
+  'Same question, asked about a business other than the resolved one — which is what deciding whether you may join a workspace requires.';
+
+/** The actor's role in a workspace, or null when they are not an active member. */
+create or replace function public.member_role(
+  p_business text default public.current_business_id(),
+  p_user     uuid default public.current_user_id(),
+  p_email    text default public.current_member_email()
+)
+returns text
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select m.role
+  from public.business_members m
+  where m.business_id = p_business
+    and m.status = 'active'
+    and (m.user_id = p_user or (m.user_id is null and p_email is not null and lower(m.email) = p_email))
+  order by (m.user_id is not null) desc
+  limit 1;
+$$;
+
+comment on function public.member_role(text, uuid, text) is
+  'A position, not a capability set. Owner and Administrator hold identical capabilities; this is what still distinguishes them.';
+
+create or replace function public.is_owner_of(p_business text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select coalesce(public.member_role(p_business) = 'owner', false);
+$$;
+
+comment on function public.is_owner_of(text) is
+  'Owner is deliberately not a permission: it is the account the workspace belongs to, so it is asked for by name wherever deleting something irreversible is the effect.';
 
 -- ---- Guard: the rules that are not a column check ------------------------
 
