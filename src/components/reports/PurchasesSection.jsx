@@ -134,7 +134,7 @@ export function PurchasesSection({ report }) {
         />
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-3">
+      <div className="grid gap-4 [&>*]:min-w-0 xl:grid-cols-3">
         <div className="xl:col-span-2">
           <PurchaseTrendChart report={report} />
         </div>
@@ -149,7 +149,7 @@ export function PurchasesSection({ report }) {
         />
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-3">
+      <div className="grid gap-4 [&>*]:min-w-0 xl:grid-cols-3">
         <ReportCard title="Against the previous period" subtitle={report.prior ? `${report.prior.from} to ${report.prior.to}` : 'Nothing dated before this window'}>
           {purchases.prior ? (
             <>

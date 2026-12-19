@@ -286,7 +286,9 @@ export function PurchaseForm({
       {/* Freight, discount, tax — and the state of the document */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_auto]">
         <div className="space-y-4">
-          <div className="grid grid-cols-3 gap-4">
+          {/* md, not sm: at 640px the money panel already takes 15rem of the dialog,
+              and three number boxes in what remains would crush their labels. */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
             <Input
               label="Freight"
               type="number"
