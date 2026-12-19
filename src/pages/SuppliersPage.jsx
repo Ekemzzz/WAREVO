@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Building2,
   CircleDashed,
+  Database,
   LayoutGrid,
   Plus,
   RefreshCw,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react'
 
 import {
+  AccessNote,
   Button,
   Card,
   EmptyState,
@@ -456,6 +458,27 @@ export default function SuppliersPage() {
               <StatCard key={stat.id} {...stat} index={index} />
             ))}
           </section>
+
+          {/* Says so when the table refused the read, rather than letting the demo
+              directory stand in quietly behind a page that looks populated. */}
+          {data.syncFailure && (
+            <div className="mt-4">
+              <AccessNote>
+                {data.source === 'demo'
+                  ? `These are the demo suppliers, not the workspace’s: ${data.syncFailure}`
+                  : data.syncFailure}
+              </AccessNote>
+            </div>
+          )}
+
+          {/* Names the register the directory came from, and what the figures beside
+              it are still measured against: the seed agrees with mockData to the
+              unit, so an agreement is not evidence of anything. */}
+          <p className="mt-4 flex items-center gap-2 text-xs text-mute/70">
+            <Database className="h-3.5 w-3.5 shrink-0 text-teal-soft" />
+            {formatNumber(rows.length)} suppliers read from {data.persistedIn} · order counts,
+            spend and delivery figures are still measured from the demo purchase register
+          </p>
 
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <Tabs

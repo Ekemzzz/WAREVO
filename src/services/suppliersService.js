@@ -23,7 +23,8 @@
 // ---------------------------------------------------------------------------
 
 import { suppliers as seedSuppliers } from '@/data/mockData'
-import { getCategories } from '@/services/categoriesService'
+import { isSupabaseConfigured, supabase } from '@/lib/supabase'
+import { ensureCategories, getCategories } from '@/services/categoriesService'
 import { ensureCatalog, getCatalog } from '@/services/productsService'
 import {
   daysLate,
@@ -64,6 +65,16 @@ export const STRATEGY_REASSIGN = 'reassign'
 
 const LIMITS = { name: 60, businessName: 80, contact: 60, email: 120, phone: 30, address: 240, notes: 500 }
 const DAY_MS = 24 * 60 * 60 * 1000
+
+/**
+ * The phone shape the column accepts: a leading `+` or an opening bracket, then up
+ * to 20 dialling characters. hasPhone() in utils/suppliers.js judges a number by its
+ * digits, which is the right test for "is there something to dial" and the wrong one
+ * here — a row the form waved through that the table refuses comes back as a
+ * database error instead of an underlined field, so the form applies the stricter
+ * of the two rules.
+ */
+const TABLE_PHONE_PATTERN = /^[+()][0-9 () .+-]{5,20}$/
 
 /** A rejected write carries field errors so the form can underline them. */
 export class SupplierValidationError extends Error {
@@ -371,6 +382,8 @@ export function validateSupplier(
   const phone = String(input.phone ?? '').trim()
   if (hasValue(phone) && !hasPhone(phone))
     errors.phone = 'Enter a diallable number, at least 7 digits'
+  else if (hasValue(phone) && !TABLE_PHONE_PATTERN.test(phone))
+    errors.phone = 'Start with + or a bracketed code, for example +44 141 555 0110'
 
   if (!hasValue(email) && !hasValue(phone))
     errors.email = 'Give an email or a phone, a supplier with neither cannot be sent an order'
@@ -564,8 +577,10 @@ export function purchaseHistory(id) {
  */
 export async function fetchSuppliers() {
   // Supplied-product counts and the categories a supplier stocks are read off the
-  // catalog, which is now the table's.
+  // catalog and the category master, both of which are now the table's.
   await ensureCatalog()
+  await ensureCategories()
+  await ensureSuppliers()
   const orders = getPurchases()
   const rows = figuresFor(ownedRows(), { orders })
   const categories = getCategories()
@@ -580,7 +595,15 @@ export async function fetchSuppliers() {
     business: getCurrentBusiness(),
     me: getCurrentUser()?.name ?? '',
     // Rows that exist but are not ours: the visibility note counts, not guesses.
+    // Against the table this is zero by construction — a supplier belonging to
+    // another business was never in the list to be filtered out.
     scopedOut: master.length - ownedRows().length,
+    // The same convention the Products and Categories pages keep: the screen says
+    // which directory it is reading. The order figures behind every count here are
+    // still the demo purchase register, and the page says so in the same note.
+    source: suppliersOrigin,
+    persistedIn: isSupabaseConfigured ? 'PostgreSQL' : 'this browser',
+    syncFailure: suppliersSyncFailure,
     facets: {
       statuses: SUPPLIER_STATUS_LIST,
       categories: [...new Set(rows.flatMap((row) => row.categories))].sort(),
@@ -606,14 +629,190 @@ export async function fetchSuppliers() {
   })
 }
 
+// ---- PostgreSQL ----------------------------------------------------------
+//
+// The directory is the table's; every figure about a supplier stays measured. The
+// register's orders are still demo rows until the Purchases step, so what this
+// section replaces is the name, the contact details and the lifecycle — not the
+// spend, the on-time rate or the order counts, which have no column here at all.
+
+/** 'demo' while mockData is behind the screen, 'supabase' once the table is. */
+let suppliersOrigin = 'demo'
+let suppliersSyncFailure = null
+let suppliersLoadedFor = null
+let suppliersLoading = null
+
+// PostgREST caps a response at the project's max-rows setting, 1000 by default.
+const PAGE_CEILING = 1000
+
+export function getSuppliersOrigin() {
+  return suppliersOrigin
+}
+
+/** Why the directory is demo data rather than the table, when it is. */
+export function getSuppliersSyncFailure() {
+  return suppliersSyncFailure
+}
+
+/** True when the table — not mockData — is behind the screen. */
+function isLive() {
+  return suppliersOrigin === 'supabase' && Boolean(supabase)
+}
+
+function dbProblem(error, subject) {
+  return new Error(`${subject} was refused by the workspace: ${error.message}`)
+}
+
+/**
+ * A suppliers row as the table stores it, in the shape the page reads.
+ *
+ * `updatedBy` has no column: the table records that a row changed
+ * (suppliers_touch_updated stamps updated_at) but not who did it, so the detail
+ * sheet says "Last changed Dec 19, 2026" and stops there rather than naming
+ * whoever happens to be reading. Purchase orders still name the supplier as text,
+ * so a rename has to travel through retitleSupplier either way.
+ */
+function fromDbSupplier(row) {
+  return normalize({
+    // bigint ids arrive as strings over the REST interface; every lookup in the
+    // app compares them with === against a number.
+    id: Number(row.id),
+    businessId: row.business_id,
+    name: row.name,
+    businessName: row.business_name ?? '',
+    contact: row.contact ?? '',
+    email: row.email ?? '',
+    phone: row.phone ?? '',
+    address: row.address ?? '',
+    notes: row.notes ?? '',
+    categories: row.categories ?? [],
+    leadTimeDays: row.lead_time_days ?? null,
+    status: row.status,
+    createdAt: row.created_at ?? null,
+    updatedAt: row.updated_at ?? null,
+  })
+}
+
+function toDbSupplier(record) {
+  return {
+    name: record.name,
+    business_name: record.businessName || null,
+    contact: record.contact || null,
+    email: record.email || null,
+    phone: record.phone || null,
+    address: record.address || null,
+    notes: record.notes || null,
+    categories: record.categories,
+    lead_time_days: record.leadTimeDays,
+    status: record.status,
+  }
+}
+
+async function loadFromDb(businessId) {
+  const { data, error } = await supabase
+    .from('suppliers')
+    .select('*')
+    .eq('business_id', businessId)
+    .order('name', { ascending: true })
+  if (error) return { message: error.message }
+
+  const rows = (data ?? []).map(fromDbSupplier)
+  return {
+    rows,
+    warning:
+      rows.length === PAGE_CEILING
+        ? `The supplier directory hit the ${PAGE_CEILING}-row read ceiling, so what the page shows is partial.`
+        : null,
+  }
+}
+
+/**
+ * Points the module at this workspace's suppliers, once per business. Memoised on
+ * the business id and on an in-flight promise, the same shape as ensureCatalog().
+ *
+ * A workspace with no suppliers is shown as empty rather than falling back to the
+ * seed: an over-restrictive policy returns zero rows with no error, which is the
+ * same shape as a genuinely empty directory, and the difference is worth a page.
+ */
+export function ensureSuppliers() {
+  if (!isSupabaseConfigured || !supabase) return Promise.resolve(false)
+  const id = getBusinessId()
+  if (!id) return Promise.resolve(false)
+  if (suppliersLoadedFor === id) return Promise.resolve(true)
+  if (suppliersLoading) return suppliersLoading
+
+  suppliersLoading = loadFromDb(id)
+    .then((result) => {
+      if (!result) {
+        suppliersSyncFailure = 'The supplier directory could not be read.'
+        return false
+      }
+      if (result.message) {
+        suppliersSyncFailure = result.message
+        return false
+      }
+      master = result.rows
+      // The counter has to clear the highest id the table handed out, or the next
+      // local row is created with an id something already has.
+      sequence = Math.max(0, ...master.map((row) => row.id)) + 1
+      suppliersOrigin = 'supabase'
+      suppliersLoadedFor = id
+      suppliersSyncFailure = result.warning ?? null
+      // The purchase form reads this module's rows through a registered getter, so
+      // a directory that changed source has to be republished, not just replaced.
+      publish()
+      return true
+    })
+    .finally(() => {
+      suppliersLoading = null
+    })
+
+  return suppliersLoading
+}
+
+async function insertSupplierOnDb(businessId, record) {
+  const { data, error } = await supabase
+    .from('suppliers')
+    .insert({ business_id: businessId, ...toDbSupplier(record) })
+    .select('*')
+    .single()
+  if (error) throw dbProblem(error, record.name)
+
+  const row = fromDbSupplier(data)
+  master = [...master, row]
+  // The identity comes from the database, so the local counter only has to stay
+  // clear of it rather than predict it.
+  sequence = Math.max(sequence, row.id + 1)
+  publish()
+  return row
+}
+
+async function patchSupplierOnDb(row, payload) {
+  const { data, error } = await supabase
+    .from('suppliers')
+    .update(payload)
+    .eq('id', row.id)
+    .eq('business_id', row.businessId ?? getBusinessId())
+    .select('*')
+    .single()
+  if (error) throw dbProblem(error, row.name)
+
+  const updated = fromDbSupplier(data)
+  master = master.map((item) => (item.id === updated.id ? updated : item))
+  publish()
+  return updated
+}
+
 // ---- Writes --------------------------------------------------------------
 
-export function createSupplier(input) {
-  return write(() => {
-    const business = requireBusiness()
-    const errors = validateSupplier(input)
-    if (Object.keys(errors).length > 0) throw new SupplierValidationError(errors)
+export async function createSupplier(input) {
+  const business = requireBusiness()
+  const errors = validateSupplier(input)
+  if (Object.keys(errors).length > 0) throw new SupplierValidationError(errors)
 
+  if (isLive()) return figuresFor([await insertSupplierOnDb(business.id, toRecord(input))])[0]
+
+  return write(() => {
     const now = new Date().toISOString()
     const row = normalize({
       ...toRecord(input),
@@ -640,6 +839,16 @@ export async function updateSupplier(id, input) {
   const existing = findOwned(id)
   const errors = validateSupplier(input, { excludingId: id })
   if (Object.keys(errors).length > 0) throw new SupplierValidationError(errors)
+
+  if (isLive()) {
+    const row = await patchSupplierOnDb(existing, toDbSupplier(toRecord(input)))
+    if (existing.name === row.name) return { ...figuresFor([row])[0], refiled: 0 }
+    // The table cascades the name onto its own purchase rows; the register the page
+    // measures is still the demo one, so the re-titling has to run here as well.
+    // Both are the same edit seen from two sides, not two edits.
+    const refiled = retitleSupplier({ from: existing.name, to: row.name, supplierId: row.id })
+    return { ...figuresFor([row])[0], refiled, renamedTo: row.name, renamedFrom: existing.name }
+  }
 
   const updated = await write(() => {
     const row = normalize({
@@ -669,11 +878,14 @@ export async function updateSupplier(id, input) {
  * alternative to deleting them: history stays readable and countable, only new
  * orders stop naming them, which is why the delete dialog offers it.
  */
-export function setSupplierStatus(id, status) {
+export async function setSupplierStatus(id, status) {
+  const row = findOwned(id)
+  const next = SUPPLIER_STATUSES[status]?.value ?? null
+  if (!next) throw new SupplierValidationError({ status: 'Pick a lifecycle status' })
+
+  if (isLive()) return figuresFor([await patchSupplierOnDb(row, { status: next })])[0]
+
   return write(() => {
-    const row = findOwned(id)
-    const next = SUPPLIER_STATUSES[status]?.value ?? null
-    if (!next) throw new SupplierValidationError({ status: 'Pick a lifecycle status' })
     master = master.map((item) =>
       item.id === row.id
         ? normalize({
@@ -699,6 +911,12 @@ export function setSupplierStatus(id, status) {
  * another of this business's orderable suppliers first, then drops the row. The
  * final count runs against the live register, so even a caller that skipped the
  * dialog cannot strand an order.
+ *
+ * Against the table the same guard exists twice over: `purchases_supplier_per_business`
+ * is ON DELETE RESTRICT, so the workspace refuses the row while any order still
+ * names it. The application check runs first because it can put the refusal into
+ * words the dialog already knows how to render — and because the register it counts
+ * is still the demo one, it is the only guard with anything to protect today.
  */
 export async function deleteSupplier(id, { strategy = STRATEGY_BLOCK, targetName = null } = {}) {
   const row = findOwned(id)
@@ -723,9 +941,23 @@ export async function deleteSupplier(id, { strategy = STRATEGY_BLOCK, targetName
     }
   }
 
+  const still = ordersNaming(row.name, getPurchases()).length
+  if (still > 0) throw new SupplierInUseError(row.name, still)
+
+  if (isLive()) {
+    const { error } = await supabase
+      .from('suppliers')
+      .delete()
+      .eq('id', row.id)
+      .eq('business_id', row.businessId ?? getBusinessId())
+    if (error) throw dbProblem(error, row.name)
+
+    master = master.filter((item) => item.id !== row.id)
+    publish()
+    return outcome
+  }
+
   return write(() => {
-    const still = ordersNaming(row.name, getPurchases()).length
-    if (still > 0) throw new SupplierInUseError(row.name, still)
     master = master.filter((item) => item.id !== row.id)
     publish()
     return outcome
