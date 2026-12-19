@@ -17,24 +17,26 @@
 // click cannot put the crate on the shelf again. `goodsStatusOf()` derives
 // 'received' from that arithmetic, which is why no form can type it in.
 //
-// The Supabase step is under way. The register is read off `purchases` and
-// `purchase_items`, and the writes that have moved over go through two doors the
-// workspace owns: raise_purchase(...) files an order and its lines in one
-// transaction with the PO drawn from next_po(), and receive_purchase(...) books a
-// delivery — the ledger entries, the line balances, the order and the receipt event
-// that names the goods-receipt note — inside one row lock, so two clerks receiving
-// the same crate cannot both be told it landed. The plan-then-write ordering below
-// is deliberately the same shape as those two functions, so the remaining writes are
-// a body change rather than a redesign.
+// The Supabase step is complete on the write side. The register is read off
+// `purchases` and `purchase_items`, and all six acts go through doors the workspace
+// owns: raise_purchase(...) files an order and its lines in one transaction with the PO
+// drawn from next_po(), place_purchase(...) sends a draft, update_purchase(...) re-lines
+// a draft or corrects a placed order's logistics, receive_purchase(...) books a delivery
+// — the ledger entries, the line balances, the order and the receipt event that names the
+// goods-receipt note — inside one row lock, record_purchase_payment(...) appends a payment
+// against what is still owed and cancel_purchase(...) stops an order. Nothing below issues
+// an UPDATE on purchases or a DELETE on purchase_items, which is what makes a double
+// click, a second clerk and a re-submitted dialog all come back as one order.
 //
-// What has not moved over yet is refused rather than run twice: while the module is
-// reading the table, a write that only lands in this browser would vanish on reload
-// and, in the case of a delivery, leave stock raised by a receipt nobody filed.
+// The plan-then-write ordering below is deliberately the same shape as those functions,
+// so the browser validates for the form's sake and the door decides for the table's. A
+// refusal from either side arrives as the same PurchaseValidationError, and a refusal from
+// the door is quoted in the door's own words rather than paraphrased here.
 // ---------------------------------------------------------------------------
 
 import { purchases as seedPurchases, suppliers as seedSuppliers } from '@/data/mockData'
 import { isSupabaseConfigured, supabase } from '@/lib/supabase'
-import { ensureCatalog, getCatalog, postStockMovements } from '@/services/productsService'
+import { ensureCatalog, getCatalog, postStockMovements, resyncCatalog } from '@/services/productsService'
 import { getCurrentBusiness, getBusinessId, getCurrentUser, requireBusiness } from '@/services/sessionService'
 import { createEmitter } from '@/utils/emitter'
 import { DATE_RANGES, isoDay, parseDate, startOfDay, withinWindow } from '@/utils/date'
@@ -239,6 +241,11 @@ function purchaseLine(line, product) {
   const cost = roundMoney(line.cost)
   return {
     key: line.key,
+    // The table's own row id, carried through an edit so a placed order can resend the
+    // lines it already has. update_purchase() compares what arrives against what is
+    // stored by id, and receive_purchase() lands a delivery on one row rather than on
+    // whichever line shares the SKU. A line that has never been filed has no id yet.
+    itemId: line.itemId ?? null,
     productId: product?.id ?? null,
     sku: product?.sku ?? line.sku,
     name: product?.name ?? line.name,
@@ -457,6 +464,26 @@ export function previewPurchase(values = {}) {
 // ---- Validation ----------------------------------------------------------
 
 /**
+ * Whether the lines on the form are still the lines on the order.
+ *
+ * Compared as a sorted multiset of (row id, quantity, unit cost) rather than in order,
+ * because a line can be retyped without being changed: the form holds text, so '5' and
+ * '5.00' are the same order. A line with no id was not on the order at all, which is
+ * itself a change. This is the same comparison update_purchase() makes inside the
+ * transaction, so the dialog and the table refuse the same edit for the same reason.
+ */
+function samePurchaseLines(stored = [], incoming = []) {
+  const shape = (list) =>
+    (list ?? [])
+      .filter((line) => hasValue(line.sku))
+      .map((line) => `${line.itemId ?? 'unfiled'}|${Math.trunc(number(line.qty))}|${roundMoney(line.cost)}`)
+      .sort()
+  const before = shape(stored)
+  const after = shape(incoming)
+  return before.length === after.length && before.every((entry, index) => entry === after[index])
+}
+
+/**
  * Every rule the write enforces, in one place, so the form can refuse while the
  * buyer is still typing and the service can refuse again at save time.
  */
@@ -556,6 +583,13 @@ export function validatePurchase(values = {}, { id = null } = {}) {
     else if ((existing.receipts?.length ?? 0) > 0 || existing.receivedUnits > 0)
       errors.po = `${existing.po} already has ${existing.receivedUnits} units received, the lines cannot be re-cut once goods have landed`
     else if (existing.status === 'cancelled') errors.po = 'A cancelled order cannot be edited'
+    // Once an order has gone to the supplier its lines are the deal that was struck, not a
+    // draft being tidied. The table refuses a re-cut — purchase_items_delete requires
+    // placed_at is null — and the register now refuses it here too, so the demo and the
+    // workspace say the same sentence. The date, the reference and the note stay editable:
+    // those are logistics, and the door agrees.
+    else if (existing.status !== 'draft' && !samePurchaseLines(existing.lines, values.lines))
+      errors.lines = `${existing.po} is already with ${existing.supplier}, so its lines are what was agreed. Correct the date, the reference or the note here, or cancel it and raise the new order.`
   }
 
   return errors
@@ -637,6 +671,7 @@ export function receiptPlan(row, input = {}) {
     if (units === 0) return
     plan.push({
       key: line.key,
+      itemId: line.itemId ?? null,
       productId: line.productId,
       sku: line.sku,
       name: line.name,
@@ -967,18 +1002,256 @@ export function resyncPurchases() {
   return ensurePurchases()
 }
 
-/**
- * The register is reading this workspace's orders, so a write that only lands in this
- * browser would vanish on reload. Until a write moves over, it is refused in words
- * instead of half-happening — and a booked delivery is the worst case of that, because
- * the units would rise on the live shelf through productsService while the receipt
- * explaining them stayed here, and the next read would deny they ever arrived.
- */
-const LIVE_WRITE_PENDING =
-  'The purchase register is reading this workspace, and this write still lands in the browser only. It has not moved to the table yet, so nothing was changed.'
+// ---- Writes: PostgreSQL --------------------------------------------------
+//
+// Six doors, all of them the workspace's own, and no UPDATE on purchases or DELETE on
+// purchase_items anywhere below. Each function takes the row lock, recomputes the money
+// from the lines and returns the order it wrote — and a plpgsql function cannot answer an
+// embedded select, so the lines are read back afterwards. That order is the honest one:
+// by then the table has decided what the lines are, and this module is reporting it.
 
-function refuseLiveWrite() {
-  if (isLive()) throw new Error(LIVE_WRITE_PENDING)
+/** The lines of one order, in the shape the register reads them. */
+async function loadPurchaseItems(purchaseId) {
+  const { data, error } = await supabase
+    .from('purchase_items')
+    .select('*')
+    .eq('purchase_id', purchaseId)
+    .order('position')
+  if (error) throw dbProblem(error, 'The lines of the order just written')
+  return data ?? []
+}
+
+/**
+ * Files an order the workspace just wrote back into the register.
+ *
+ * The table owns the identities now, so the local counters only have to stay clear of the
+ * ids it handed out rather than predict them. Receipt and payment ids are per-order
+ * ordinals inside the jsonb, so bumping those two is about not colliding with a demo row
+ * in a browser that switches register mid-session, not about matching the table.
+ */
+async function fileLivePurchase(row) {
+  const stored = fromDbPurchase(row, await loadPurchaseItems(row.id))
+  rows = rows.some((item) => item.id === stored.id)
+    ? rows.map((item) => (item.id === stored.id ? stored : item))
+    : [stored, ...rows]
+  rows.sort(newestFirst)
+  purchaseSequence = Math.max(purchaseSequence, stored.id + 1)
+  receiptSequence = Math.max(
+    receiptSequence,
+    0,
+    ...(stored.receipts ?? []).map((event) => Number(event.id) || 0),
+  )
+  paymentSequence = Math.max(
+    paymentSequence,
+    0,
+    ...(stored.payments ?? []).map((entry) => Number(entry.id) || 0),
+  )
+  return stored
+}
+
+/** One line of the form, as the doors take it. */
+const toDbPurchaseLine = (line) => ({
+  item_id: line.itemId ?? null,
+  product_id: line.productId ?? null,
+  sku: String(line.sku ?? '').trim() || null,
+  qty: Math.trunc(number(line.qty)),
+  unit_cost: roundMoney(line.cost),
+})
+
+/**
+ * A promised day, handed to the table at noon UTC.
+ *
+ * The column is a timestamptz and the form records a day. Local midnight is what the
+ * buyer means and what this browser would send, and it is also what a session west of
+ * UTC reads back as the day before — which would move a delivery date and could trip the
+ * rule that an order cannot promise a day earlier than the one it was raised on. Noon is
+ * twelve hours clear of either edge, which covers every civil offset in use.
+ */
+function toDbInstant(date) {
+  if (!date) return null
+  return new Date(
+    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0),
+  ).toISOString()
+}
+
+/**
+ * A door's refusal, in the shape the dialogs already read.
+ *
+ * The functions raise in words a buyer can act on — "PO-12 is already placed, only a
+ * draft can be placed." — and PostgREST hands that text back. It is filed against the
+ * order rather than against an input, because what was refused is the order, and the page
+ * then quotes the door instead of inventing a sentence here. A raw constraint violation
+ * reads worse and is still passed through unchanged: paraphrasing it would be guessing at
+ * what the table meant.
+ */
+function liveRefusal(error, fallback) {
+  const message = String(error?.message ?? '').trim() || fallback
+  return new PurchaseValidationError({ po: message }, message)
+}
+
+/** The order form's money fields, as the doors take them. */
+const toDbTerms = (values) => ({
+  p_discount: number(values.discount),
+  p_freight: number(values.freight),
+  p_tax_rate: number(values.taxRate),
+  p_reference: String(values.reference ?? '').trim().toUpperCase() || null,
+  p_note: String(values.note ?? '').trim() || null,
+  p_expected_at: toDbInstant(parseDate(values.expected)),
+})
+
+/**
+ * One door, called.
+ *
+ * A door that refuses answers with a message, and a door that is denied to us answers
+ * with nothing at all — PostgREST can hand back a null payload with no error, and a
+ * missing `returning` clause would look the same from here. Both are a refusal, and
+ * `fileLivePurchase()` reading `row.id` off nothing would surface as a TypeError, which
+ * the page would report as a crash rather than as the door saying no. So the payload is
+ * checked in the one place all six calls pass through.
+ */
+async function callDoor(name, params, fallback) {
+  const { data, error } = await supabase.rpc(name, params)
+  if (error || !data) throw liveRefusal(error, fallback)
+  return data
+}
+
+async function raisePurchaseOnDb(input, lines, placing) {
+  const data = await callDoor(
+    'raise_purchase',
+    {
+      p_supplier: String(input.supplier).trim(),
+      p_lines: lines.map(toDbPurchaseLine),
+      ...toDbTerms(input),
+      p_place: placing,
+      p_deposit: hasValue(input.amountPaid) ? roundMoney(input.amountPaid) : 0,
+      p_method: input.method ?? 'bank',
+    },
+    'The workspace refused this order.',
+  )
+
+  const created = snapshot(await fileLivePurchase(data))
+  announcePurchase({ purchase: created, stage: placing ? 'placed' : 'raised' })
+  return {
+    purchase: created,
+    movements: [],
+    units: 0,
+    // next_po() belongs to the workspace, so the form is told the number is drawn there
+    // rather than being promised one this browser guessed at.
+    nextPo: null,
+  }
+}
+
+async function placePurchaseOnDb(row) {
+  const data = await callDoor(
+    'place_purchase',
+    { p_purchase_id: row.id },
+    `${row.po} could not be placed.`,
+  )
+
+  const placed = snapshot(await fileLivePurchase(data))
+  announcePurchase({ purchase: placed, stage: 'placed' })
+  return placed
+}
+
+async function editPurchaseOnDb(row, input, lines) {
+  const data = await callDoor(
+    'update_purchase',
+    {
+      p_purchase_id: row.id,
+      p_supplier: String(input.supplier).trim(),
+      // Write-through, the way the form works: every field the dialog holds is sent, not
+      // only the ones that changed. A placed order has to resend its own lines to prove it
+      // has not re-cut them, which is why the dialog keeps them on screen read-only.
+      p_lines: lines.map(toDbPurchaseLine),
+      ...toDbTerms(input),
+    },
+    `${row.po} could not be edited.`,
+  )
+  return snapshot(await fileLivePurchase(data))
+}
+
+async function receivePurchaseOnDb(row, plan, input) {
+  const data = await callDoor(
+    'receive_purchase',
+    {
+      p_purchase_id: row.id,
+      p_lines: plan.map((entry) => ({
+        item_id: entry.itemId ?? null,
+        product_id: entry.productId ?? null,
+        sku: entry.sku ?? null,
+        qty: entry.units,
+      })),
+      p_note: String(input.note ?? '').trim() || null,
+      // Left blank on purpose when the buyer did not bring a note number: the door mints
+      // GRN-<po>-<n> from the receipts already filed, which is the one sequence two clerks
+      // cannot both be handed.
+      p_grn: String(input.grn ?? '').trim(),
+    },
+    'The delivery was not booked.',
+  )
+
+  // The shelf moved inside the table, so the local copy of it is thrown away and read
+  // again rather than patched by hand. Editing the figures here is exactly how a browser
+  // ends up showing stock the ledger does not have.
+  await resyncCatalog()
+
+  const stored = await fileLivePurchase(data)
+  const received = snapshot(stored)
+  const event = received.receipts?.at(-1) ?? null
+  announcePurchase({
+    purchase: received,
+    stage: 'received',
+    grn: event?.grn ?? '',
+    units: event?.units ?? 0,
+  })
+
+  const moved = new Set(plan.map((entry) => entry.productId).filter((id) => id != null))
+  return {
+    purchase: received,
+    grn: event?.grn ?? String(input.grn ?? '').trim(),
+    units: event?.units ?? plan.reduce((sum, entry) => sum + entry.units, 0),
+    // The receipt event carries the movement references the door posted, which is what the
+    // page counts when it says how many movements a delivery filed.
+    movements: (event?.refs ?? []).map((ref) => ({ ref })),
+    products: getCatalog()
+      .filter((product) => moved.has(product.id))
+      .map(projectPurchaseProduct),
+    outstanding: stored.outstandingUnits,
+    complete: stored.outstandingUnits <= 0,
+    status: stored.status,
+    statusLabel: stored.statusLabel,
+  }
+}
+
+async function payPurchaseOnDb(row, { amount, method, note, reference } = {}) {
+  const data = await callDoor(
+    'record_purchase_payment',
+    {
+      p_purchase_id: row.id,
+      p_amount: roundMoney(number(amount)),
+      p_method: method,
+      p_note: String(note ?? '').trim() || null,
+      p_reference: String(reference ?? '').trim().toUpperCase() || null,
+    },
+    'The payment was not recorded.',
+  )
+  return snapshot(await fileLivePurchase(data))
+}
+
+async function cancelPurchaseOnDb(row, reason) {
+  const data = await callDoor(
+    'cancel_purchase',
+    { p_purchase_id: row.id, p_reason: reason },
+    `${row.po} was not cancelled.`,
+  )
+
+  const stored = await fileLivePurchase(data)
+  return {
+    purchase: snapshot(stored),
+    landed: stored.receivedUnits,
+    owed: stored.balance,
+    expected: stored.outstandingUnits,
+  }
 }
 
 // ---- Writes --------------------------------------------------------------
@@ -1039,28 +1312,32 @@ const resolveProduct = (line, byId, bySku) =>
  * and the delivery apart is what makes a repeated status change harmless — the document
  * can be re-written all day, and the stock only changes when a crate is booked in.
  */
-export function createPurchase(input = {}) {
+export async function createPurchase(input = {}) {
+  requireBusiness()
+  const errors = validatePurchase(input)
+  if (Object.keys(errors).length > 0) throw new PurchaseValidationError(errors)
+
+  const catalog = getCatalog()
+  const byId = new Map(catalog.map((product) => [product.id, product]))
+  const bySku = new Map(catalog.map((product) => [String(product.sku).toUpperCase(), product]))
+  const lines = (input.lines ?? [])
+    .filter((line) => hasValue(line.sku))
+    .map((line) => purchaseLine(line, resolveProduct(line, byId, bySku)))
+    .map((line) => ({ ...line, received: 0 }))
+  const placing = input.place !== 'draft'
+
+  // From here the order is the workspace's to settle: the PO is drawn from next_po(), the
+  // money is recomputed from the lines inside the transaction, and a deposit is filed as a
+  // payment event rather than written onto the document.
+  if (isLive()) return raisePurchaseOnDb(input, lines, placing)
+
   return write(() => {
-    requireBusiness()
-    refuseLiveWrite()
-    const errors = validatePurchase(input)
-    if (Object.keys(errors).length > 0) throw new PurchaseValidationError(errors)
-
-    const catalog = getCatalog()
-    const byId = new Map(catalog.map((product) => [product.id, product]))
-    const bySku = new Map(catalog.map((product) => [String(product.sku).toUpperCase(), product]))
-    const lines = (input.lines ?? [])
-      .filter((line) => hasValue(line.sku))
-      .map((line) => purchaseLine(line, resolveProduct(line, byId, bySku)))
-      .map((line) => ({ ...line, received: 0 }))
-
     const money = poTotals({
       lines,
       freight: input.freight,
       discount: input.discount,
       taxRate: input.taxRate,
     })
-    const placing = input.place !== 'draft'
     const now = new Date()
     const me = getCurrentUser()?.name ?? 'Unknown user'
     const expected = parseDate(input.expected)
@@ -1132,19 +1409,23 @@ export function createPurchase(input = {}) {
  * Sends a draft to the supplier. Nothing moves but the clock the order is on: still no
  * stock, still no payment — just a promise the business has now made out loud.
  */
-export function placePurchase(id) {
-  return write(() => {
-    requireBusiness()
-    refuseLiveWrite()
-    const row = requirePurchase(id)
-    if (row.status !== 'draft')
-      throw new PurchaseValidationError(
-        { status: `${row.po} is already ${row.statusLabel.toLowerCase()}, only a draft can be placed` },
-        'Nothing changed',
-      )
-    if ((row.lines ?? []).length === 0)
-      throw new PurchaseValidationError({ lines: 'Add at least one product before placing the order' })
+export async function placePurchase(id) {
+  requireBusiness()
+  const row = requirePurchase(id)
+  if (row.status !== 'draft')
+    throw new PurchaseValidationError(
+      { status: `${row.po} is already ${row.statusLabel.toLowerCase()}, only a draft can be placed` },
+      'Nothing changed',
+    )
+  if ((row.lines ?? []).length === 0)
+    throw new PurchaseValidationError({ lines: 'Add at least one product before placing the order' })
 
+  // The door re-dates the order to the day it actually goes out and lifts a promise that
+  // has already been overtaken, which is the one place a date the buyer did not type is
+  // written — and it can only be reached by an order whose own date is moving.
+  if (isLive()) return placePurchaseOnDb(row)
+
+  return write(() => {
     const now = new Date()
     const me = getCurrentUser()?.name ?? 'Unknown user'
     const next = settle({
@@ -1162,36 +1443,42 @@ export function placePurchase(id) {
 }
 
 /**
- * Re-lines an order before anything lands. Money already paid is kept: the deposit was a
- * real event, so the edit refuses rather than quietly reinterpreting it against a new total.
+ * Corrects an order before anything lands. A draft is re-lined freely; a placed order may
+ * only have its logistics fixed, because its lines are the deal the supplier was given.
+ * Money already paid is kept either way: the deposit was a real event, so the edit refuses
+ * rather than quietly reinterpreting it against a new total.
  */
-export function updatePurchase(id, input = {}) {
-  return write(() => {
-    requireBusiness()
-    refuseLiveWrite()
-    const row = requirePurchase(id)
-    const errors = validatePurchase(input, { id })
-    if (Object.keys(errors).length > 0) throw new PurchaseValidationError(errors)
+export async function updatePurchase(id, input = {}) {
+  requireBusiness()
+  const row = requirePurchase(id)
+  const errors = validatePurchase(input, { id })
+  if (Object.keys(errors).length > 0) throw new PurchaseValidationError(errors)
 
-    const catalog = getCatalog()
-    const byId = new Map(catalog.map((product) => [product.id, product]))
-    const bySku = new Map(catalog.map((product) => [String(product.sku).toUpperCase(), product]))
-    const lines = (input.lines ?? [])
-      .filter((line) => hasValue(line.sku))
-      .map((line) => purchaseLine(line, resolveProduct(line, byId, bySku)))
-      .map((line) => ({ ...line, received: Math.trunc(number(line.received)) }))
+  const catalog = getCatalog()
+  const byId = new Map(catalog.map((product) => [product.id, product]))
+  const bySku = new Map(catalog.map((product) => [String(product.sku).toUpperCase(), product]))
+  const lines = (input.lines ?? [])
+    .filter((line) => hasValue(line.sku))
+    .map((line) => purchaseLine(line, resolveProduct(line, byId, bySku)))
+    .map((line) => ({ ...line, received: Math.trunc(number(line.received)) }))
 
-    const money = poTotals({
-      lines,
-      freight: input.freight,
-      discount: input.discount,
-      taxRate: input.taxRate,
+  const money = poTotals({
+    lines,
+    freight: input.freight,
+    discount: input.discount,
+    taxRate: input.taxRate,
+  })
+  if (row.amountPaid > money.total)
+    throw new PurchaseValidationError({
+      lines: `${row.po} already has ${roundMoney(row.amountPaid)} paid on it, which these lines do not owe`,
     })
-    if (row.amountPaid > money.total)
-      throw new PurchaseValidationError({
-        lines: `${row.po} already has ${roundMoney(row.amountPaid)} paid on it, which these lines do not owe`,
-      })
 
+  // Write-through: the whole form is resent, because a placed order has to show the door
+  // that its supplier, its terms and its lines are the ones it already has. The dialog
+  // keeps those fields on screen for exactly that reason.
+  if (isLive()) return editPurchaseOnDb(row, input, lines)
+
+  return write(() => {
     const expected = parseDate(input.expected)
     const placing = input.place !== 'draft'
     const next = settle({
@@ -1238,20 +1525,27 @@ export function updatePurchase(id, input = {}) {
  * is one `receive_purchase(...)` RPC in one transaction with a SELECT ... FOR UPDATE per
  * product, which additionally closes the window between two clerks reading the remainder.
  */
-export function receivePurchase(id, input = {}) {
+export async function receivePurchase(id, input = {}) {
+  requireBusiness()
+  const row = requirePurchase(id)
+  const errors = validateReceipt(row, input)
+  if (Object.keys(errors).length > 0)
+    throw new PurchaseValidationError(errors, 'Nothing was booked into stock')
+
+  const { plan, total } = receiptPlan(row, input)
+
+  // Against the table the delivery is one call: the door holds the row lock, posts each
+  // movement, moves the line balances and appends the receipt event in the same
+  // transaction, so two clerks reading the same remainder cannot both be told it landed.
+  // It is also today's delivery — post_stock_movement() takes no timestamp, so the ledger
+  // entry is dated when it is written and the dialog says so instead of offering a date.
+  if (isLive()) return receivePurchaseOnDb(row, plan, input)
+
+  const grn = String(input.grn ?? '').trim() || nextGrn(row)
+  const when = parseDate(input.receivedAt) ?? new Date()
+  const me = String(input.user ?? '').trim() || getCurrentUser()?.name || 'Unknown user'
+
   return write(() => {
-    requireBusiness()
-    refuseLiveWrite()
-    const row = requirePurchase(id)
-    const errors = validateReceipt(row, input)
-    if (Object.keys(errors).length > 0)
-      throw new PurchaseValidationError(errors, 'Nothing was booked into stock')
-
-    const { plan, total } = receiptPlan(row, input)
-    const grn = String(input.grn ?? '').trim() || nextGrn(row)
-    const when = parseDate(input.receivedAt) ?? new Date()
-    const me = String(input.user ?? '').trim() || getCurrentUser()?.name || 'Unknown user'
-
     // 1. The shelf, as one all-or-nothing batch. A line whose SKU has since left the
     //    catalog comes back keyed to that line, so the form can point at it.
     let dispatched
@@ -1336,15 +1630,18 @@ export function receivePurchase(id, input = {}) {
  * predates this module stays 'unrecorded' until the whole total is on file, because the
  * gap is unknown rather than unpaid.
  */
-export function recordPayment(id, { amount, method, note, reference } = {}) {
-  return write(() => {
-    requireBusiness()
-    refuseLiveWrite()
-    const row = requirePurchase(id)
-    const errors = validatePayment({ amount, method, reference }, row)
-    if (Object.keys(errors).length > 0)
-      throw new PurchaseValidationError(errors, 'The payment was not recorded')
+export async function recordPayment(id, { amount, method, note, reference } = {}) {
+  requireBusiness()
+  const row = requirePurchase(id)
+  const errors = validatePayment({ amount, method, reference }, row)
+  if (Object.keys(errors).length > 0)
+    throw new PurchaseValidationError(errors, 'The payment was not recorded')
 
+  // The door re-checks the balance under the row lock, so two payments typed against the
+  // same remaining figure cannot both land — the second is refused by what the first wrote.
+  if (isLive()) return payPurchaseOnDb(row, { amount, method, note, reference })
+
+  return write(() => {
     const paid = roundMoney(number(amount))
     const me = getCurrentUser()?.name ?? 'Unknown user'
     const given = String(reference ?? '').trim().toUpperCase()
@@ -1375,24 +1672,27 @@ export function recordPayment(id, { amount, method, note, reference } = {}) {
  * is its own record with its own reason. What has not landed simply stops being expected,
  * and the debt for what did land stands until it is paid.
  */
-export function cancelPurchase(id, { reason } = {}) {
-  return write(() => {
-    requireBusiness()
-    refuseLiveWrite()
-    const row = requirePurchase(id)
-    if (row.status === 'cancelled')
-      throw new PurchaseValidationError({ status: `${row.po} is already cancelled` }, 'Nothing changed')
-    if (row.status === 'received')
-      throw new PurchaseValidationError(
-        {
-          status: `${row.po} is fully received, there is nothing left to stop. Send the goods back with a stock return instead`,
-        },
-        'Nothing changed',
-      )
-    const note = String(reason ?? '').trim()
-    if (!note)
-      throw new PurchaseValidationError({ reason: 'A cancellation needs a reason for the audit trail' })
+export async function cancelPurchase(id, { reason } = {}) {
+  requireBusiness()
+  const row = requirePurchase(id)
+  if (row.status === 'cancelled')
+    throw new PurchaseValidationError({ status: `${row.po} is already cancelled` }, 'Nothing changed')
+  if (row.status === 'received')
+    throw new PurchaseValidationError(
+      {
+        status: `${row.po} is fully received, there is nothing left to stop. Send the goods back with a stock return instead`,
+      },
+      'Nothing changed',
+    )
+  const note = String(reason ?? '').trim()
+  if (!note)
+    throw new PurchaseValidationError({ reason: 'A cancellation needs a reason for the audit trail' })
 
+  // The door writes two columns and nothing else: what landed stays on the shelf and in
+  // the ledger, and the debt for it stands until it is paid.
+  if (isLive()) return cancelPurchaseOnDb(row, note)
+
+  return write(() => {
     const now = new Date()
     const next = settle({
       ...row,
@@ -1550,9 +1850,10 @@ export async function fetchPurchases() {
     me: getCurrentUser()?.name ?? '',
     business: getCurrentBusiness()?.name ?? null,
     // A preview of the number the register would hand out, so the form can show one
-    // before saving. Against the table the workspace draws the real PO from next_po()
-    // when the order is raised, which is what keeps two buyers off the same number.
-    nextPo: nextPo(),
+    // before saving. Against the table there is no honest guess to make: next_po() draws
+    // from a sequence the workspace owns, and a rolled-back order burns a number, so the
+    // highest PO on screen is not necessarily the next one out. The form says so.
+    nextPo: isLive() ? null : nextPo(),
     // The convention the Products, Categories and Supplier pages keep: the screen says
     // which register it is measuring, and says so out loud when the read failed.
     source: registerOrigin,

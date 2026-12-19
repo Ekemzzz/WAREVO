@@ -173,6 +173,12 @@ export default function PurchasesPage() {
   const cancelRow = cancelFor == null ? null : rows.find((row) => row.id === cancelFor) ?? null
   const editRow = editingId == null ? null : rows.find((row) => row.id === editingId) ?? null
 
+  // An order that has gone to the supplier keeps its lines, its supplier and its terms —
+  // that is the agreement, and the workspace refuses an edit that re-cuts it. The dialog
+  // shows them read-only instead of offering a change that can only be refused on save.
+  // A draft is still a draft, and a cancelled order is refused outright by the service.
+  const dealLocked = Boolean(editRow) && editRow.status !== 'draft'
+
   const openNew = (product, supplierName = '') => {
     setEditingId(null)
     setErrors({})
@@ -756,7 +762,9 @@ export default function PurchasesPage() {
         title={editRow ? `Edit ${editRow.po}` : 'New purchase order'}
         description={
           editRow
-            ? `${editRow.supplier} · ordered ${editRow.ordered} · the lines can still be re-cut because nothing has landed`
+            ? dealLocked
+              ? `${editRow.supplier} · placed ${editRow.ordered} · its lines and terms are the agreement, so only the delivery date, the reference and the note can be corrected here`
+              : `${editRow.supplier} · ordered ${editRow.ordered} · the lines can still be re-cut because nothing has landed`
             : 'The supplier, the lines and the money owed, filed as one document that moves no stock.'
         }
         footer={
@@ -784,6 +792,7 @@ export default function PurchasesPage() {
           suppliers={data?.suppliers ?? []}
           nextPo={data?.nextPo}
           recordedBy={data?.me}
+          dealLocked={dealLocked}
           busy={busy}
         />
       </Modal>
@@ -844,6 +853,7 @@ export default function PurchasesPage() {
           onChange={setReceiveField}
           onUnitChange={setReceiveUnit}
           onSubmit={saveReceive}
+          liveRegister={data?.source === 'supabase'}
           busy={busy}
         />
       </Modal>

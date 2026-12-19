@@ -33,6 +33,11 @@ const PLANTING = [
 //  fall out of the receipt ledger, and letting a form pick them is exactly how a repeated
 //  status update ends up double-counting stock. And in edit mode there is no money field: a
 //  deposit is a payment event already on the ledger, so re-typing it here would book it twice.
+//
+//  `dealLocked` is the third shape of the same idea. Once an order has gone to the supplier its
+//  lines, its supplier and its terms are the agreement, not a draft being tidied, and the
+//  workspace refuses an edit that re-cuts them. They are shown read-only rather than hidden, so
+//  the buyer can see what the order says while correcting the date it is expected on.
  
 export function PurchaseForm({
   formId = 'purchase-form',
@@ -48,6 +53,7 @@ export function PurchaseForm({
   suppliers = [],
   nextPo,
   recordedBy,
+  dealLocked = false,
   busy = false,
 }) {
   const preview = previewPurchase(values)
@@ -81,6 +87,8 @@ export function PurchaseForm({
               <span className="font-medium text-ink/85">{nextPo ?? 'the next PO number'}</span>{' '}
               is issued when the order is saved.
             </>
+          ) : dealLocked ? (
+            'The delivery date, the reference and the note can be corrected. The lines, the supplier and the terms are what was agreed with them.'
           ) : (
             'Saving re-lines this order, no stock has landed against it yet.'
           )}
@@ -117,7 +125,7 @@ export function PurchaseForm({
                     .join(' · ')
                 : 'Who this order goes to'
             }
-            disabled={busy}
+            disabled={busy || dealLocked}
           >
             <option value="">Select a supplier…</option>
             {suppliers.map((supplier) => (
@@ -167,7 +175,7 @@ export function PurchaseForm({
             size="sm"
             type="button"
             onClick={() => onAddLine?.()}
-            disabled={busy}
+            disabled={busy || dealLocked}
           >
             <Plus className="h-3.5 w-3.5" />
             Add product
@@ -199,7 +207,7 @@ export function PurchaseForm({
                       value={String(line.productId ?? '')}
                       onChange={pickProduct(line)}
                       error={lineError}
-                      disabled={busy}
+                      disabled={busy || dealLocked}
                     >
                       <option value="">Select a product…</option>
                       {products.map((row) => (
@@ -221,7 +229,7 @@ export function PurchaseForm({
                       error={qtyError}
                       placeholder="0"
                       className="text-right"
-                      disabled={busy}
+                      disabled={busy || dealLocked}
                     />
                   </div>
                   <div className="min-w-0">
@@ -235,7 +243,7 @@ export function PurchaseForm({
                       error={costError}
                       placeholder="0.00"
                       className="text-right"
-                      disabled={busy}
+                      disabled={busy || dealLocked}
                     />
                   </div>
                   <p className="pt-2 text-right text-sm font-medium text-ink/90">
@@ -244,7 +252,7 @@ export function PurchaseForm({
                   <button
                     type="button"
                     onClick={() => onRemoveLine?.(line.key)}
-                    disabled={busy || (values.lines ?? []).length === 1}
+                    disabled={busy || dealLocked || (values.lines ?? []).length === 1}
                     aria-label={`Remove line ${index + 1}`}
                     className="mt-1.5 rounded-lg p-1.5 text-mute/70 transition-colors hover:bg-danger/10 hover:text-danger disabled:cursor-not-allowed disabled:opacity-40"
                   >
@@ -266,6 +274,13 @@ export function PurchaseForm({
         </div>
 
         {errors.lines && <p className="mt-2 text-xs text-danger">{errors.lines}</p>}
+        {dealLocked && !errors.lines && (
+          <p className="mt-2 text-xs text-mute/70">
+            These are the lines {values.supplier || 'the supplier'} was given. To change what is
+            ordered, cancel this order and raise a new one — a cancelled order keeps its receipts,
+            so what has already arrived stays on the shelf.
+          </p>
+        )}
       </section>
 
       {/* Freight, discount, tax — and the state of the document */}
@@ -282,7 +297,7 @@ export function PurchaseForm({
               error={errors.freight}
               placeholder="0.00"
               hint="Part of what the goods cost"
-              disabled={busy}
+              disabled={busy || dealLocked}
             />
             <Input
               label="Discount"
@@ -294,7 +309,7 @@ export function PurchaseForm({
               error={errors.discount}
               placeholder="0.00"
               hint="Off the goods only"
-              disabled={busy}
+              disabled={busy || dealLocked}
             />
             <Input
               label="Tax rate (%)"
@@ -306,7 +321,7 @@ export function PurchaseForm({
               error={errors.taxRate}
               placeholder="0"
               hint="On goods plus freight"
-              disabled={busy}
+              disabled={busy || dealLocked}
             />
           </div>
 
