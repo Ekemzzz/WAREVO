@@ -227,8 +227,12 @@ export default function DashboardPage() {
             ))}
           </section>
 
+          {/* Every chart card is allowed to shrink: a Recharts svg is drawn at a fixed
+              pixel width, and a grid item whose minimum width equals that drawing would
+              otherwise pin the row at whatever width the chart first measured — which on
+              a phone means the desktop figure, forever. */}
           {/* Sales overview + category distribution */}
-          <section className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <section className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 lg:grid-cols-3">
             <div className="lg:col-span-2">
               <SalesOverviewChart
                 data={data.salesSeries}
@@ -245,7 +249,7 @@ export default function DashboardPage() {
           </section>
 
           {/* Inventory movement + top movers */}
-          <section className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <section className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 lg:grid-cols-3">
             <div className="lg:col-span-2">
               <StockTrendChart
                 data={data.movementSeries}
@@ -257,7 +261,7 @@ export default function DashboardPage() {
           </section>
 
           {/* Stock health + reorder queue */}
-          <section className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <section className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 lg:grid-cols-3">
             <div className="lg:col-span-2">
               <StockLevelCard
                 tiers={data.stockTiers}
@@ -273,7 +277,7 @@ export default function DashboardPage() {
           </section>
 
           {/* New catalog lines + activity feed */}
-          <section className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <section className="mt-6 grid grid-cols-1 gap-4 [&>*]:min-w-0 lg:grid-cols-3">
             <div className="lg:col-span-2">
               <RecentlyAddedProducts items={data.recentlyAdded} rangeLabel={rangeLabel} />
             </div>

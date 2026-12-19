@@ -171,7 +171,8 @@ export function DataTable({
               </Select>
             )}
           </div>
-          <div className="flex items-center gap-1">
+          {/* Wraps so a register with many pages cannot push the footer wider than a phone. */}
+          <div className="flex flex-wrap items-center gap-1">
             <IconButton
               onClick={() => pagination.onPageChange(pagination.page - 1)}
               disabled={pagination.page <= 1}
