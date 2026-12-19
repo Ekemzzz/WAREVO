@@ -30,7 +30,7 @@
 import { ensureCategories, getCategories } from '@/services/categoriesService'
 import { ensureCatalog, getCatalog, getLedger, summarizeProducts, stockThreshold } from '@/services/productsService'
 import { ensurePurchases, getPurchases, summarizePurchases } from '@/services/purchasesService'
-import { getSales, summarizeSales } from '@/services/salesService'
+import { ensureSales, getSales, summarizeSales } from '@/services/salesService'
 import { ensureSuppliers, getSuppliers } from '@/services/suppliersService'
 import { getBusinessId, getBusinessProfile } from '@/services/sessionService'
 import { DAY_MS, daySpan, isoDay, parseDate, startOfDay } from '@/utils/date'
@@ -1192,6 +1192,10 @@ export async function fetchReports(query = {}) {
   // held would report against a name the report cannot place.
   await ensurePurchases()
   await ensureSuppliers()
+  // Revenue, margin, the best-seller table and the channel split are cut from the invoices, and
+  // productsService hands the same rows to sell-through. Without this the report would pair the
+  // workspace's stock and buying with somebody else's selling.
+  await ensureSales()
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {
