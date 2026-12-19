@@ -29,9 +29,9 @@
 
 import { ensureCategories, getCategories } from '@/services/categoriesService'
 import { ensureCatalog, getCatalog, getLedger, summarizeProducts, stockThreshold } from '@/services/productsService'
-import { getPurchases, summarizePurchases } from '@/services/purchasesService'
+import { ensurePurchases, getPurchases, summarizePurchases } from '@/services/purchasesService'
 import { getSales, summarizeSales } from '@/services/salesService'
-import { getSuppliers } from '@/services/suppliersService'
+import { ensureSuppliers, getSuppliers } from '@/services/suppliersService'
 import { getBusinessId, getBusinessProfile } from '@/services/sessionService'
 import { DAY_MS, daySpan, isoDay, parseDate, startOfDay } from '@/utils/date'
 import {
@@ -1185,6 +1185,13 @@ export async function fetchReports(query = {}) {
   // The category donut and the per-category rows read this module's colors and
   // facet, so the master has to be the table's before the figures are built.
   await ensureCategories()
+  // Purchase spend, the bought-value tile and the supplier rows are cut from the
+  // register, which is a table read as well — without it the report would pair the
+  // workspace's stock with somebody else's buying. The directory is named alongside it:
+  // once the orders are the table's, an order citing a supplier the demo list never
+  // held would report against a name the report cannot place.
+  await ensurePurchases()
+  await ensureSuppliers()
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {
