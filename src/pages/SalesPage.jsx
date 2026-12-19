@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
+  Database,
   Download,
   Plus,
   RefreshCw,
@@ -9,6 +10,7 @@ import {
 } from 'lucide-react'
 
 import {
+  AccessNote,
   Button,
   DateRangeFilter,
   EmptyState,
@@ -337,9 +339,11 @@ export default function SalesPage() {
 
   const exportRegister = () =>
     push({
-      title: 'CSV export queued',
-      description: `${formatNumber(view.length)} invoices, generation runs server-side once Supabase is connected.`,
-      tone: 'info',
+      title: 'CSV export is not built',
+      // Quoted once the register is a table's, because "queued" would describe a file that no
+      // code writes and a server that was never asked.
+      description: `${formatNumber(view.length)} invoices are on screen. Nothing has been generated or downloaded — the export exists as a button only.`,
+      tone: 'warning',
     })
 
   const columns = useMemo(
@@ -427,7 +431,13 @@ export default function SalesPage() {
               <EmptyState
                 icon={ReceiptText}
                 title="No sales yet"
-                description="Nothing has been sold on this register. Recording a sale issues the invoice, deducts the units and posts one stock movement per line."
+                description={
+                  data?.source === 'supabase'
+                    ? // Says which register is empty and what the button does about it, rather than
+                      // leaving a table with no rows looking like a read that quietly failed.
+                      'This workspace has filed no invoices. Recording a sale here writes one where it belongs: record_sale() draws the number, takes the units off the shelf and files the invoice, its lines and the stock movements in one transaction, so it is still on this table after a refresh.'
+                    : 'Nothing has been sold on this register. Recording a sale issues the invoice, deducts the units and posts one stock movement per line.'
+                }
               >
                 <Button onClick={() => openNew(null)}>
                   <Plus className="h-4 w-4" />
@@ -516,6 +526,23 @@ export default function SalesPage() {
               />
             )}
           </section>
+
+          <p className="mt-4 flex items-center gap-2 text-xs text-mute/70">
+            <Database className="h-3.5 w-3.5 shrink-0 text-teal-soft" />
+            {formatNumber(rows.length)} invoices read from {data.persistedIn}
+          </p>
+
+          {/* Says so when the table refused the read, rather than letting the generated demo
+              history stand in quietly behind cards that look populated. */}
+          {data.syncFailure && (
+            <div className="mt-3">
+              <AccessNote>
+                {data.source === 'demo'
+                  ? `These are the demo invoices, not the workspace’s: ${data.syncFailure}`
+                  : data.syncFailure}
+              </AccessNote>
+            </div>
+          )}
         </>
       )}
 
