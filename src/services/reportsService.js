@@ -28,7 +28,7 @@
 // ---------------------------------------------------------------------------
 
 import { getCategories } from '@/services/categoriesService'
-import { getCatalog, getLedger, summarizeProducts, stockThreshold } from '@/services/productsService'
+import { ensureCatalog, getCatalog, getLedger, summarizeProducts, stockThreshold } from '@/services/productsService'
 import { getPurchases, summarizePurchases } from '@/services/purchasesService'
 import { getSales, summarizeSales } from '@/services/salesService'
 import { getSuppliers } from '@/services/suppliersService'
@@ -1180,7 +1180,8 @@ function buildLimits({ profile, period, sales, salesAll, purchases, purchaseAll,
 }
 
 /** Async face of the same call — the page consumes this one. */
-export function fetchReports(query = {}) {
+export async function fetchReports(query = {}) {
+  await ensureCatalog()
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {

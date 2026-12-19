@@ -24,7 +24,7 @@
 
 import { suppliers as seedSuppliers } from '@/data/mockData'
 import { getCategories } from '@/services/categoriesService'
-import { getCatalog } from '@/services/productsService'
+import { ensureCatalog, getCatalog } from '@/services/productsService'
 import {
   daysLate,
   getPurchases,
@@ -562,7 +562,10 @@ export function purchaseHistory(id) {
  * The fetch the page runs: rows, the session, honest counters for what is hidden
  * and what no longer lines up, and the filter facets built from the data itself.
  */
-export function fetchSuppliers() {
+export async function fetchSuppliers() {
+  // Supplied-product counts and the categories a supplier stocks are read off the
+  // catalog, which is now the table's.
+  await ensureCatalog()
   const orders = getPurchases()
   const rows = figuresFor(ownedRows(), { orders })
   const categories = getCategories()

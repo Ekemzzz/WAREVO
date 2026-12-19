@@ -18,6 +18,7 @@ import {
   sales,
   warehouses,
 } from '@/data/mockData'
+import { isSupabaseConfigured, supabase } from '@/lib/supabase'
 import { getBusinessId, getCurrentUser, requireBusiness } from '@/services/sessionService'
 import { createEmitter } from '@/utils/emitter'
 import { parseDate, startOfDay } from '@/utils/date'
@@ -645,13 +646,185 @@ export function postStockMovements(inputs = []) {
   return plans.map(applyStockMovement)
 }
 
+// ---- Persistence: PostgreSQL ---------------------------------------------
+//
+// The read half of the catalog. Writes still land in the module-level arrays, so
+// a change made on the page survives a reload only once the write paths come
+// over too — that is the next step, not a gap in this one.
+//
+// `catalogOrigin` exists because a fallback nobody can detect is
+// indistinguishable from a success. Ask the service which register it is
+// showing rather than guessing from a screen that looks right either way: the
+// seed and mockData hold the same 28 SKUs, so identical numbers prove nothing
+// on their own.
+
+/** 'demo' while mockData is behind the screen, 'database' once the table is. */
+let catalogOrigin = 'demo'
+let syncFailure = null
+let loadedFor = null
+let loading = null
+
+// PostgREST caps a response at the project's max-rows setting, 1000 by default.
+// A catalog that outgrows it would be truncated silently, and a short list is
+// exactly what a partial read looks like from the page.
+const PAGE_CEILING = 1000
+
+export function getCatalogOrigin() {
+  return catalogOrigin
+}
+
+/** Why the catalog is demo data rather than the table, when it is. */
+export function getSyncFailure() {
+  return syncFailure
+}
+
+/** A products row as the table stores it, in the shape the pages read. */
+function fromDbProduct(row) {
+  const added = row.created_at ? new Date(row.created_at) : null
+  const modified = row.updated_at ? new Date(row.updated_at) : added
+  return normalize({
+    // bigint ids arrive as strings over the REST interface; every lookup in the
+    // app compares them with === against a number.
+    id: Number(row.id),
+    businessId: row.business_id,
+    sku: row.sku,
+    name: row.name,
+    variant: row.variant ?? '',
+    category: row.category,
+    warehouse: row.warehouse ?? '',
+    quantity: Number(row.quantity) || 0,
+    // Left undefined on purpose: normalize() substitutes the threshold from
+    // settings, and a column default would freeze today's preference into rows.
+    reorderPoint: row.reorder_point ?? undefined,
+    costPrice: Number(row.cost_price),
+    sellingPrice: Number(row.selling_price),
+    image: row.image ?? '',
+    description: row.description ?? '',
+    variants: Number(row.variants) || 0,
+    addedDate: added ? dayLabel(added) : undefined,
+    modifiedDate: modified ? dayLabel(modified) : undefined,
+    modifiedTime: modified ? timeLabel(modified) : undefined,
+  })
+}
+
+/**
+ * A stock_movements row. Every figure here is authoritative — the balance was
+ * computed inside post_stock_movement() with the row locked — so this does not
+ * go back through ledgerRow(), which would re-derive a delta the database
+ * already settled and overwrite the actor with whoever is reading.
+ */
+function fromDbMovement(row) {
+  return {
+    id: Number(row.id),
+    ref: row.ref,
+    businessId: row.business_id,
+    type: row.type,
+    productId: row.product_id == null ? null : Number(row.product_id),
+    sku: row.sku,
+    product: row.product_name,
+    direction: row.direction,
+    quantity: Number(row.quantity),
+    delta: Number(row.delta),
+    previousQuantity: row.previous_quantity ?? null,
+    newQuantity: row.new_quantity ?? null,
+    reason: row.reason ?? '',
+    user: row.actor_name || 'Unknown user',
+    recordedBy: row.recorded_by || row.actor_name || '',
+    location: row.location ?? '',
+    fromLocation: row.from_location ?? null,
+    toLocation: row.to_location ?? null,
+    at: row.occurred_at,
+    system: Boolean(row.is_system),
+    reverses: row.reverses ?? null,
+  }
+}
+
+async function loadFromDb(businessId) {
+  const [productResult, movementResult] = await Promise.all([
+    supabase
+      .from('products')
+      .select('*')
+      .eq('business_id', businessId)
+      .order('sku', { ascending: true }),
+    supabase
+      .from('stock_movements')
+      .select('*')
+      .eq('business_id', businessId)
+      .order('occurred_at', { ascending: false }),
+  ])
+
+  if (productResult.error) return { message: productResult.error.message }
+  if (movementResult.error) return { message: movementResult.error.message }
+
+  const warning =
+    productResult.data.length === PAGE_CEILING || movementResult.data.length === PAGE_CEILING
+      ? `The catalog or ledger hit the ${PAGE_CEILING}-row read ceiling, so what the page shows is partial.`
+      : null
+
+  return {
+    products: (productResult.data ?? []).map(fromDbProduct),
+    ledger: (movementResult.data ?? []).map(fromDbMovement),
+    warning,
+  }
+}
+
+/**
+ * Points the module at this workspace's rows, once per business.
+ *
+ * Memoised on the business id and on an in-flight promise, so the services that
+ * read the catalog synchronously (dashboard, categories, sales, purchases,
+ * suppliers, reports, movements) can each await the same round trip instead of
+ * issuing seven. Resolves true when the table is behind the screen.
+ *
+ * A signed-in workspace with no rows is shown as empty. Falling back to the demo
+ * catalog there would be the comfortable wrong answer: it is the same shape as
+ * an RLS policy that quietly filters everything out, and the difference between
+ * "this shop has no products yet" and "nothing you are allowed to see came back"
+ * is the difference between an onboarding screen and a bug.
+ */
+export function ensureCatalog() {
+  if (!isSupabaseConfigured || !supabase) return Promise.resolve(false)
+  const id = getBusinessId()
+  if (!id) return Promise.resolve(false)
+  if (loadedFor === id) return Promise.resolve(true)
+  if (loading) return loading
+
+  loading = loadFromDb(id)
+    .then((result) => {
+      if (!result) {
+        syncFailure = 'The catalog could not be read.'
+        return false
+      }
+      if (result.message) {
+        syncFailure = result.message
+        return false
+      }
+      catalog = result.products
+      ledger = result.ledger
+      // Both counters have to clear the highest id the table handed out, or the
+      // next local row is created with an id something already has.
+      sequence = Math.max(0, ...catalog.map((row) => row.id)) + 1
+      movementSequence = Math.max(0, ...ledger.map((row) => row.id)) + 1
+      catalogOrigin = 'database'
+      loadedFor = id
+      syncFailure = result.warning ?? null
+      return true
+    })
+    .finally(() => {
+      loading = null
+    })
+
+  return loading
+}
+
 // ---- Reads ---------------------------------------------------------------
 
 /**
  * The catalog plus everything the page derives around it: filter facets,
  * sell-through per SKU and each SKU's last ledger entries.
  */
-export function fetchProducts({ days = 30 } = {}) {
+export async function fetchProducts({ days = 30 } = {}) {
+  await ensureCatalog()
   const now = new Date()
   const names = getCategoryNames()
   const inUse = [...new Set(catalog.map((row) => row.category))]

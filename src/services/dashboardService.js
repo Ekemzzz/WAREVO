@@ -11,7 +11,7 @@
 // ---------------------------------------------------------------------------
 
 import { LOW_STOCK_THRESHOLD, categoryColors, recentActivities } from '@/data/mockData'
-import { getCatalog, getLedger, getSaleRecords } from '@/services/productsService'
+import { ensureCatalog, getCatalog, getLedger, getSaleRecords } from '@/services/productsService'
 import { getPurchases, supplierBySku } from '@/services/purchasesService'
 import { parseDate, startOfDay } from '@/utils/date'
 
@@ -375,7 +375,10 @@ export function getDashboardSnapshot(rangeValue = '30', now = new Date()) {
  * Async face of the same call — the page consumes this so its skeleton, empty
  * and error paths already match the shape a real Supabase query will have.
  */
-export function fetchDashboardSnapshot(rangeValue = '30') {
+export async function fetchDashboardSnapshot(rangeValue = '30') {
+  // The KPI tiles, the stock tiers and the category shares are all cut from the
+  // catalog, so the snapshot waits for the table rather than describing demo rows.
+  await ensureCatalog()
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {

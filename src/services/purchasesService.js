@@ -26,7 +26,7 @@
 // ---------------------------------------------------------------------------
 
 import { purchases as seedPurchases, suppliers as seedSuppliers } from '@/data/mockData'
-import { getCatalog, postStockMovements } from '@/services/productsService'
+import { ensureCatalog, getCatalog, postStockMovements } from '@/services/productsService'
 import { getCurrentBusiness, getBusinessId, getCurrentUser, requireBusiness } from '@/services/sessionService'
 import { createEmitter } from '@/utils/emitter'
 import { DATE_RANGES, isoDay, parseDate, startOfDay, withinWindow } from '@/utils/date'
@@ -1198,7 +1198,8 @@ export function supplierBySku() {
  * catalog the order lines pick from, the supplier master and the session that signs the
  * order.
  */
-export function fetchPurchases() {
+export async function fetchPurchases() {
+  await ensureCatalog()
   const catalog = getCatalog()
   return read({
     rows: rows.map(snapshot),

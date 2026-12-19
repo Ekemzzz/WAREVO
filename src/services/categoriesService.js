@@ -18,6 +18,7 @@ import { categories as seedCategories, categoryColors } from '@/data/mockData'
 import {
   countProductsByCategory,
   deleteProductsByCategory,
+  ensureCatalog,
   getCatalog,
   listProductsByCategory,
   moveProductsByCategory,
@@ -243,7 +244,10 @@ export function getCategories() {
   return figuresFor(ownedRows())
 }
 
-export function fetchCategories() {
+export async function fetchCategories() {
+  // Every count on this page is summed from the catalog, so the catalog is read
+  // first even though the category master itself is still the demo one.
+  await ensureCatalog()
   const rows = figuresFor(ownedRows())
   const catalog = getCatalog()
   const names = new Set(ownedRows().map((row) => row.name))

@@ -18,6 +18,7 @@
 
 import { teamMembers, warehouses } from '@/data/mockData'
 import {
+  ensureCatalog,
   findMovement,
   getCatalog,
   getLedger,
@@ -283,7 +284,10 @@ function withProductVisuals(rows, products) {
 }
 
 /** The whole ledger, newest first, plus the facets the toolbar offers. */
-export function fetchMovements() {
+export async function fetchMovements() {
+  // The ledger and the catalog are one register in productsService, so this call
+  // is what pulls both from the table for the movements page.
+  await ensureCatalog()
   const products = getMovementProducts()
   const rows = withProductVisuals(getLedger(), products)
   return read({

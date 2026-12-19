@@ -23,6 +23,7 @@
 
 import { sales as seedSales } from '@/data/mockData'
 import {
+  ensureCatalog,
   getCatalog,
   postStockMovements,
   registerSaleSource,
@@ -715,7 +716,10 @@ export function salesWithin(window, now = new Date()) {
  * live catalog the product picker sells from, and the session that signs the
  * invoice.
  */
-export function fetchSales() {
+export async function fetchSales() {
+  // Sales are priced against the shelf, so the catalog has to be the table's
+  // before these rows are read or the page quotes demo stock figures.
+  await ensureCatalog()
   const catalog = getCatalog()
   return read({
     rows: rows.map(snapshot),
