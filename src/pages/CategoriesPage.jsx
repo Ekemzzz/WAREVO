@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import {
+  Database,
   FolderPlus,
   Package,
   RefreshCw,
@@ -9,6 +10,7 @@ import {
 } from 'lucide-react'
 
 import {
+  AccessNote,
   Button,
   EmptyState,
   Modal,
@@ -430,6 +432,26 @@ export default function CategoriesPage() {
               </Button>
             )}
           </div>
+
+          {/* Names the register the master came from, in the same words the Products
+              page uses. The seed and mockData hold the same five categories, so the
+              counts agreeing is not evidence of anything — this line is. */}
+          <p className="mt-3 flex items-center gap-2 text-xs text-mute/70">
+            <Database className="h-3.5 w-3.5 shrink-0 text-teal-soft" />
+            {formatNumber(rows.length)} categories read from {data.persistedIn}
+          </p>
+
+          {/* Says so when the table refused the read, rather than letting the demo
+              master stand in quietly behind cards that look populated. */}
+          {data.syncFailure && (
+            <div className="mt-3">
+              <AccessNote>
+                {data.source === 'demo'
+                  ? `These are the demo categories, not the workspace’s: ${data.syncFailure}`
+                  : data.syncFailure}
+              </AccessNote>
+            </div>
+          )}
 
           <section className="mt-4">
             {rows.length === 0 ? (

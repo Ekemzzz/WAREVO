@@ -15,6 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import { categories as seedCategories, categoryColors } from '@/data/mockData'
+import { isSupabaseConfigured, supabase } from '@/lib/supabase'
 import {
   countProductsByCategory,
   deleteProductsByCategory,
@@ -22,7 +23,9 @@ import {
   getCatalog,
   listProductsByCategory,
   moveProductsByCategory,
+  registerCategoryPrimer,
   registerCategorySource,
+  resyncCatalog,
 } from '@/services/productsService'
 import {
   belongsToCurrentBusiness,
@@ -95,10 +98,12 @@ function normalize(row) {
 
 /**
  * Seed rows belong to the signed-in business. One row is filed under a different
- * business on purpose: it proves the scoping filter works instead of asserting
- * it, and the Supabase step replaces this whole block with a `where business_id`
- * query. Its `products`/`stockValue` columns from mockData are deliberately
- * dropped — those figures are derived, never stored.
+ * business on purpose: it proves the scoping filter works instead of asserting it.
+ * Once the table is behind the screen (`ensureCategories`) this whole block is
+ * replaced by its rows, and the foreign row with it — the table cannot return a
+ * category that is not ours, so there is nothing left to filter. Its
+ * `products`/`stockValue` columns from mockData are deliberately dropped in both
+ * cases — those figures are derived, never stored.
  */
 const FOREIGN_BUSINESS_ID = 'biz_northwind_demo'
 
@@ -176,6 +181,10 @@ function publish() {
 }
 
 publish()
+//  The product side reads the same master, so it is handed the loader as well as
+//  the getter: without it, a category created in the table would not be selectable
+//  on the Products page until someone visited Categories first.
+registerCategoryPrimer(ensureCategories)
 
 // ---- Validation ----------------------------------------------------------
 
@@ -246,8 +255,9 @@ export function getCategories() {
 
 export async function fetchCategories() {
   // Every count on this page is summed from the catalog, so the catalog is read
-  // first even though the category master itself is still the demo one.
+  // first even though the two masters come from separate tables.
   await ensureCatalog()
+  await ensureCategories()
   const rows = figuresFor(ownedRows())
   const catalog = getCatalog()
   const names = new Set(ownedRows().map((row) => row.name))
@@ -255,8 +265,16 @@ export async function fetchCategories() {
     rows,
     business: getCurrentBusiness(),
     // Honest counter for the visibility note: rows that exist but are not ours.
+    // Against the table this is zero by construction — the read is scoped, so a
+    // category belonging to another business was never in the list to filter out.
     scopedOut: master.length - ownedRows().length,
     facets: { statuses: ['active', 'archived'] },
+    // The same convention the Products page keeps: the screen states which register
+    // it is reading, because the seed was generated from mockData and agrees with
+    // it to the unit, so identical figures prove nothing on their own.
+    persistedIn: isSupabaseConfigured ? 'PostgreSQL' : 'this browser',
+    source: categoriesOrigin,
+    syncFailure: categoriesSyncFailure,
     integrity: {
       // Products filed under a name this business no longer has a master row for.
       orphans: catalog.filter((product) => !names.has(product.category)).length,
@@ -302,14 +320,186 @@ export function planDeletion(id) {
   }
 }
 
+// ---- PostgreSQL ----------------------------------------------------------
+//
+// The table holds the master; the figures stay derived. Nothing below writes a
+// product count or a stock value, because `categories` has no column for either —
+// productsService owns those, so a card on this page and a row on the Products
+// page are the same sum read twice rather than two numbers that drift apart.
+
+/** 'demo' while mockData is behind the screen, 'supabase' once the table is. */
+let categoriesOrigin = 'demo'
+let categoriesSyncFailure = null
+let categoriesLoadedFor = null
+let categoriesLoading = null
+
+// PostgREST caps a response at the project's max-rows setting, 1000 by default.
+const PAGE_CEILING = 1000
+
+export function getCategoriesOrigin() {
+  return categoriesOrigin
+}
+
+/** Why the master is demo data rather than the table, when it is. */
+export function getCategoriesSyncFailure() {
+  return categoriesSyncFailure
+}
+
+/** True when the table — not mockData — is behind the screen. */
+function isLive() {
+  return categoriesOrigin === 'supabase' && Boolean(supabase)
+}
+
+function dbProblem(error, subject) {
+  return new Error(`${subject} was refused by the workspace: ${error.message}`)
+}
+
+/**
+ * A categories row as the table stores it, in the shape the page reads.
+ *
+ * `color` is resolved here rather than stored: a null column means nobody chose a
+ * tint, and normalize() then applies the mockData palette or the default. Writing
+ * that fallback into the row would freeze today's palette into the master, which
+ * is why toDbCategory never sends the column either.
+ */
+function fromDbCategory(row) {
+  return normalize({
+    // bigint ids arrive as strings over the REST interface; every lookup in the
+    // app compares them with === against a number.
+    id: Number(row.id),
+    businessId: row.business_id,
+    name: row.name,
+    code: row.code ?? '',
+    status: row.status,
+    description: row.description ?? '',
+    subCategories: row.sub_categories ?? [],
+    color: row.color ?? null,
+    image: row.image ?? '',
+  })
+}
+
+/** Editable columns. `color` is absent on purpose, see fromDbCategory(). */
+function toDbCategory(record) {
+  return {
+    name: record.name,
+    code: record.code || null,
+    status: record.status,
+    description: record.description || null,
+    sub_categories: record.subCategories,
+    image: record.image || null,
+  }
+}
+
+async function loadFromDb(businessId) {
+  const { data, error } = await supabase
+    .from('categories')
+    .select('*')
+    .eq('business_id', businessId)
+    .order('name', { ascending: true })
+  if (error) return { message: error.message }
+
+  const rows = (data ?? []).map(fromDbCategory)
+  return {
+    rows,
+    warning:
+      rows.length === PAGE_CEILING
+        ? `The category master hit the ${PAGE_CEILING}-row read ceiling, so what the page shows is partial.`
+        : null,
+  }
+}
+
+/**
+ * Points the module at this workspace's categories, once per business.
+ *
+ * Memoised on the business id and on an in-flight promise, the same shape as
+ * ensureCatalog(): the services that read the master synchronously (suppliers,
+ * reports, and productsService through the registered source) each await the same
+ * round trip rather than issuing four.
+ *
+ * A signed-in workspace with no categories is shown as empty. Falling back to the
+ * demo master there would be the comfortable wrong answer — it is the same shape
+ * as an RLS policy that quietly filters everything out.
+ */
+export function ensureCategories() {
+  if (!isSupabaseConfigured || !supabase) return Promise.resolve(false)
+  const id = getBusinessId()
+  if (!id) return Promise.resolve(false)
+  if (categoriesLoadedFor === id) return Promise.resolve(true)
+  if (categoriesLoading) return categoriesLoading
+
+  categoriesLoading = loadFromDb(id)
+    .then((result) => {
+      if (!result) {
+        categoriesSyncFailure = 'The category master could not be read.'
+        return false
+      }
+      if (result.message) {
+        categoriesSyncFailure = result.message
+        return false
+      }
+      master = result.rows
+      // The counter has to clear the highest id the table handed out, or the next
+      // local row is created with an id something already has.
+      sequence = Math.max(0, ...master.map((row) => row.id)) + 1
+      categoriesOrigin = 'supabase'
+      categoriesLoadedFor = id
+      categoriesSyncFailure = result.warning ?? null
+      // The product picker reads this module's names, so a master that changed
+      // source has to be republished, not just replaced.
+      publish()
+      return true
+    })
+    .finally(() => {
+      categoriesLoading = null
+    })
+
+  return categoriesLoading
+}
+
+/** Writes the row and returns it as the table saved it. */
+async function insertCategoryOnDb(businessId, record) {
+  const { data, error } = await supabase
+    .from('categories')
+    .insert({ business_id: businessId, ...toDbCategory(record) })
+    .select('*')
+    .single()
+  if (error) throw dbProblem(error, record.name)
+
+  const row = fromDbCategory(data)
+  master = [...master, row]
+  // The identity comes from the database, so the local counter only has to stay
+  // clear of it rather than predict it.
+  sequence = Math.max(sequence, row.id + 1)
+  publish()
+  return row
+}
+
+async function patchCategoryOnDb(row, payload) {
+  const { data, error } = await supabase
+    .from('categories')
+    .update(payload)
+    .eq('id', row.id)
+    .eq('business_id', row.businessId ?? getBusinessId())
+    .select('*')
+    .single()
+  if (error) throw dbProblem(error, row.name)
+
+  const updated = fromDbCategory(data)
+  master = master.map((item) => (item.id === updated.id ? updated : item))
+  publish()
+  return updated
+}
+
 // ---- Writes --------------------------------------------------------------
 
-export function createCategory(input) {
-  return write(() => {
-    const business = requireBusiness()
-    const errors = validateCategory(input)
-    if (Object.keys(errors).length > 0) throw new CategoryValidationError(errors)
+export async function createCategory(input) {
+  const business = requireBusiness()
+  const errors = validateCategory(input)
+  if (Object.keys(errors).length > 0) throw new CategoryValidationError(errors)
 
+  if (isLive()) return figuresFor([await insertCategoryOnDb(business.id, toRecord(input))])[0]
+
+  return write(() => {
     const row = normalize({ ...toRecord(input), id: sequence++, businessId: business.id })
     master = [...master, row]
     publish()
@@ -321,11 +511,28 @@ export function createCategory(input) {
  * Saves a category and keeps the catalog consistent: if the name changed, every
  * product filed under the old name is re-filed, so no SKU points at a category
  * that no longer exists. `moved` tells the page how many were re-tagged.
+ *
+ * Against the table the re-filing is not this module's job: the foreign key is
+ * ON UPDATE CASCADE, so the one UPDATE that renames the master moves the SKUs with
+ * it. What is still this module's job is the copy of the catalog it keeps in
+ * memory — after a cascade the guess is stale, so it is dropped and read back.
  */
 export async function updateCategory(id, input) {
   const existing = findOwned(id)
   const errors = validateCategory(input, { excludingId: id })
   if (Object.keys(errors).length > 0) throw new CategoryValidationError(errors)
+
+  if (isLive()) {
+    const record = toRecord(input)
+    const renamed = existing.name !== record.name
+    // Counted before the write, because the statement that renames the category
+    // is the statement that re-files the products; after it, nothing is left
+    // under the old name to count.
+    const moved = renamed ? countProductsByCategory(existing.name) : 0
+    const row = await patchCategoryOnDb(existing, toDbCategory(record))
+    if (renamed && moved > 0) await resyncCatalog()
+    return { ...figuresFor([row])[0], moved }
+  }
 
   const updated = await write(() => {
     const row = normalize({ ...existing, ...toRecord(input) })
@@ -342,10 +549,13 @@ export async function updateCategory(id, input) {
 }
 
 /** Flips active/archived. Archiving keeps products intact by design. */
-export function setCategoryStatus(id, status) {
+export async function setCategoryStatus(id, status) {
+  const row = findOwned(id)
+  const next = status === 'archived' ? 'archived' : 'active'
+
+  if (isLive()) return figuresFor([await patchCategoryOnDb(row, { status: next })])[0]
+
   return write(() => {
-    const row = findOwned(id)
-    const next = status === 'archived' ? 'archived' : 'active'
     master = master.map((item) =>
       item.id === row.id ? normalize({ ...item, status: next }) : item,
     )
@@ -363,6 +573,11 @@ export function setCategoryStatus(id, status) {
  * them and writes their stock off in the movement ledger. The final check runs
  * against the live catalog, so even a caller that skipped the dialog cannot
  * delete a category that still contains products.
+ *
+ * Against the table the same guard exists twice over: `products_category_per_business`
+ * is ON DELETE RESTRICT, so the database refuses the row while any SKU still names
+ * it. The application check runs first because it can put the refusal into words
+ * the dialog already knows how to render.
  */
 export async function deleteCategory(id, { strategy = STRATEGY_BLOCK, targetName = null } = {}) {
   const row = findOwned(id)
@@ -391,9 +606,23 @@ export async function deleteCategory(id, { strategy = STRATEGY_BLOCK, targetName
     }
   }
 
+  const still = countProductsByCategory(row.name)
+  if (still > 0) throw new CategoryInUseError(row.name, still)
+
+  if (isLive()) {
+    const { error } = await supabase
+      .from('categories')
+      .delete()
+      .eq('id', row.id)
+      .eq('business_id', row.businessId ?? getBusinessId())
+    if (error) throw dbProblem(error, row.name)
+
+    master = master.filter((item) => item.id !== row.id)
+    publish()
+    return { ...outcome, productCount: count }
+  }
+
   return write(() => {
-    const still = countProductsByCategory(row.name)
-    if (still > 0) throw new CategoryInUseError(row.name, still)
     master = master.filter((item) => item.id !== row.id)
     publish()
     return { ...outcome, productCount: count }
