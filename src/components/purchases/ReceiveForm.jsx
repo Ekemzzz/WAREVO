@@ -16,6 +16,12 @@ import { outstandingAllocation, receiptPlan } from '@/services/purchasesService'
 //  Where an order arrived with units counted at order level only — the demo history stores one
 //  number per order and no line split — the form says so and refuses to guess. Those units are
 //  subtracted from what is outstanding, so booking everything still expected cannot double them.
+//
+//  `liveRegister` changes one promise. Against the table the delivery is booked by
+//  receive_purchase(), which posts each movement through post_stock_movement() — a function
+//  with no timestamp argument at all — so the ledger dates a delivery the moment it is written
+//  and a back-dated note cannot be filed. The date is shown as today's and locked rather than
+//  left editable and then ignored, and the hint says why.
  
 export function ReceiveForm({
   formId = 'receive-form',
@@ -25,6 +31,7 @@ export function ReceiveForm({
   onChange,
   onUnitChange,
   onSubmit,
+  liveRegister = false,
   busy = false,
 }) {
   if (!row) return null
@@ -167,8 +174,12 @@ export function ReceiveForm({
           value={values.receivedAt}
           onChange={(event) => onChange('receivedAt', event.target.value)}
           error={errors.receivedAt}
-          hint="Back-dating is allowed, a note can be entered a day late"
-          disabled={busy}
+          hint={
+            liveRegister
+              ? 'Booked today: the ledger dates a delivery when it is written, so one entered a day late is filed a day late'
+              : 'Back-dating is allowed, a note can be entered a day late'
+          }
+          disabled={busy || liveRegister}
         />
       </div>
 
