@@ -1203,21 +1203,29 @@ are the template for the rest.
 Help & Support, the header's `GlobalSearch`, the Dashboard greeting and
 `components/common/Avatar` are what is left of the direct-import style.
 `src/lib/supabase.js` is queried by `notificationsService`, `settingsService`,
-`teamService`, `productsService`, `categoriesService` and `suppliersService` — the
-catalog, the stock ledger, the category master and the supplier directory are
-PostgreSQL tables now, scoped by the row-level policies in
-`20261219000000_core_inventory.sql` and filled with the demo rows by
-`20261219180000_seed_demo_catalog.sql`. On-hand is never written from the browser:
+`teamService`, `productsService`, `categoriesService`, `suppliersService` and
+`purchasesService` — the catalog, the stock ledger, the category master, the supplier
+directory and the purchase register are PostgreSQL tables now, scoped by the row-level
+policies in `20261219000000_core_inventory.sql` and filled with the demo rows by
+`20261219180000_seed_demo_catalog.sql` and
+`20261219210000_seed_demo_purchases.sql`. On-hand is never written from the browser:
 every balance moves through `post_stock_movement()`, so a figure and the entry that
 explains it land together or not at all, and a category rename is filed by the
-foreign key (`ON UPDATE CASCADE`) rather than by a second UPDATE. Products reads the
-category master through the loader `categoriesService` hands it
-(`registerCategoryPrimer`), which keeps the dependency one-way while still letting
-Products offer a category that was added under Categories.
+foreign key (`ON UPDATE CASCADE`) rather than by a second UPDATE. A supplier rename
+re-files their orders the same way, which is the same trick `purchases_supplier_per_business`
+performs, and `receive_purchase(...)` books a delivery inside one row lock so two clerks
+cannot both file the same crate. Products reads the category master through the loader
+`categoriesService` hands it (`registerCategoryPrimer`) and Purchases reads the supplier
+master through the loader `suppliersService` hands it (`registerSupplierPrimer`), which
+keeps both dependencies one-way while still letting a page offer a row that was added
+under its own module.
 `sessionService` takes only the auth identity off the same client (and `settingsService`
 writes an account change through `auth.updateUser`).
-Every other service still answers from demo records and the
-browser's own storage until its step lands — Sales, Purchases, and the Dashboard and
-Reports figures measured from those two registers. Where Supabase is not configured the same
+The purchase register is read from `purchases` and `purchase_items` — orders, lines,
+receipt events and payments, derived status and no stored one — but a write there that has
+no door yet is refused in words rather than filed in this browser only, so a live order
+cannot be half-moved. Every other service still answers from demo records and the
+browser's own storage until its step lands — Sales is the register left, along with the
+sales-side figures the Dashboard and Reports pages measure from it. Where Supabase is not configured the same
 call paths run in demo mode and the page says which store is answering, so no screen
 hides behind a connection it does not have.
