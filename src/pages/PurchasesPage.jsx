@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Download,
+  Database,
   Plus,
   RefreshCw,
   ShoppingCart,
@@ -10,6 +11,7 @@ import {
 } from 'lucide-react'
 
 import {
+  AccessNote,
   Button,
   DateRangeFilter,
   EmptyState,
@@ -74,7 +76,7 @@ function buildStats(summary) {
       value: formatCurrency(summary.owed),
       icon: 'banknote',
       tone: summary.owed > 0 ? 'danger' : 'teal',
-      caption: `${formatCurrency(summary.paid)} paid on file · ${formatNumber(summary.moneyUnrecorded)} order${summary.moneyUnrecorded === 1 ? '' : 's'} with no money history${summary.owedCancelled > 0 ? ` · ${formatCurrency(summary.owedCancelled)} of it on cancelled orders that took delivery` : ''}`,
+      caption: `${formatCurrency(summary.paid)} paid on file · ${formatNumber(summary.moneyUnrecorded)} order${summary.moneyUnrecorded === 1 ? '' : 's'} with no money history${summary.owedCancelled > 0 ? ` · ${formatCurrency(summary.owedCancelled)} of it owed on cancelled orders` : ''}`,
     },
     {
       id: 'late',
@@ -130,6 +132,18 @@ export default function PurchasesPage() {
   const summary = useMemo(
     () => (data ? summarizePurchases(windowed) : null),
     [data, windowed],
+  )
+  // Against the table, "nothing has been paid" is a measured thing: every row states its own
+  // payments, so an order with no deposit booked is one whose money simply has not moved yet.
+  // `summary.moneyUnrecorded` counts something else entirely — orders whose money history
+  // predates this module — and that is a demo-file figure which is always zero here.
+  const nothingPaid = useMemo(
+    () =>
+      windowed.filter(
+        (row) =>
+          row.status !== 'draft' && row.status !== 'cancelled' && (Number(row.amountPaid) || 0) <= 0,
+      ).length,
+    [windowed],
   )
   const stats = useMemo(() => (summary ? buildStats(summary) : []), [summary])
 
@@ -681,22 +695,55 @@ export default function PurchasesPage() {
             )}
           </section>
 
+          <p className="mt-4 flex items-center gap-2 text-xs text-mute/70">
+            <Database className="h-3.5 w-3.5 shrink-0 text-teal-soft" />
+            {formatNumber(rows.length)} orders read from {data.persistedIn}
+          </p>
+
+          {/* Says so when the table refused the read, rather than letting the demo
+              register stand in quietly behind cards that look populated. */}
+          {data.syncFailure && (
+            <div className="mt-3">
+              <AccessNote>
+                {data.source === 'demo'
+                  ? `These are the demo orders, not the workspace’s: ${data.syncFailure}`
+                  : data.syncFailure}
+              </AccessNote>
+            </div>
+          )}
+
           <p className="mt-4 flex flex-wrap items-center gap-2 text-xs leading-5 text-mute/70">
             <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             An order never changes stock on its own, a booked delivery does, and the receipt
             ledger is what decides whether an order is partially or fully received, so
             re-marking one cannot count a crate twice.{' '}
-            {formatNumber(summary.untraceable)} order
-            {summary.untraceable === 1 ? '' : 's'} in the existing history count{' '}
-            {formatNumber(summary.carriedUnits)} units with no line record,{' '}
-            {formatNumber(summary.moneyUnrecorded)} have no payments on file
-            {summary.restated > 0
-              ? `, ${formatNumber(summary.restated)} read differently once their own numbers were counted`
-              : ''}
-            {summary.unreconciled > 0
-              ? ` and ${formatNumber(summary.unreconciled)} state a total their lines do not add up to`
-              : ''}
-            . {data.business && `Filed under ${data.business}.`}
+            {data.source === 'supabase'
+              ? // A row read off the table has no units that arrived without a line behind
+                // them: qty_received lives on the line and the receipt event names it. Nor does
+                // it have money that predates this module — the payments are on the row, so what
+                // is still unsettled is stated off them instead of a gap that cannot exist.
+                <>
+                Every order here is a row in the register, so nothing counts units it has no
+                line for; {formatNumber(nothingPaid)} placed
+                {nothingPaid === 1 ? ' order has' : ' orders have'} nothing paid against them
+                {summary.unreconciled > 0
+                  ? `, and ${formatNumber(summary.unreconciled)} state a total their lines do not add up to`
+                  : ''}
+                .
+                </>
+              : <>
+                {formatNumber(summary.untraceable)} order
+                {summary.untraceable === 1 ? '' : 's'} in the existing history count{' '}
+                {formatNumber(summary.carriedUnits)} units with no line record,{' '}
+                {formatNumber(summary.moneyUnrecorded)} have no payments on file
+                {summary.restated > 0
+                  ? `, ${formatNumber(summary.restated)} read differently once their own numbers were counted`
+                  : ''}
+                {summary.unreconciled > 0
+                  ? ` and ${formatNumber(summary.unreconciled)} state a total their lines do not add up to`
+                  : ''}
+                .</>}
+            {data.business && `Filed under ${data.business}.`}
           </p>
         </>
       )}

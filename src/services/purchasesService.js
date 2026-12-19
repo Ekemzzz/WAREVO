@@ -17,15 +17,23 @@
 // click cannot put the crate on the shelf again. `goodsStatusOf()` derives
 // 'received' from that arithmetic, which is why no form can type it in.
 //
-// The Supabase step turns receivePurchase() into one RPC — receive_purchase(...)
-// inserting into purchase_receipts, purchase_receipt_lines and stock_movements,
-// updating the order status and bumping product quantities inside a single
-// transaction, with a SELECT ... FOR UPDATE per product so two clerks receiving
-// the same delivery cannot both book it. The plan-then-write ordering below is
-// deliberately the same shape, so the swap is a body change, not a redesign.
+// The Supabase step is under way. The register is read off `purchases` and
+// `purchase_items`, and the writes that have moved over go through two doors the
+// workspace owns: raise_purchase(...) files an order and its lines in one
+// transaction with the PO drawn from next_po(), and receive_purchase(...) books a
+// delivery — the ledger entries, the line balances, the order and the receipt event
+// that names the goods-receipt note — inside one row lock, so two clerks receiving
+// the same crate cannot both be told it landed. The plan-then-write ordering below
+// is deliberately the same shape as those two functions, so the remaining writes are
+// a body change rather than a redesign.
+//
+// What has not moved over yet is refused rather than run twice: while the module is
+// reading the table, a write that only lands in this browser would vanish on reload
+// and, in the case of a delivery, leave stock raised by a receipt nobody filed.
 // ---------------------------------------------------------------------------
 
 import { purchases as seedPurchases, suppliers as seedSuppliers } from '@/data/mockData'
+import { isSupabaseConfigured, supabase } from '@/lib/supabase'
 import { ensureCatalog, getCatalog, postStockMovements } from '@/services/productsService'
 import { getCurrentBusiness, getBusinessId, getCurrentUser, requireBusiness } from '@/services/sessionService'
 import { createEmitter } from '@/utils/emitter'
@@ -141,6 +149,22 @@ export function registerSupplierSource(getter) {
   if (typeof getter === 'function') supplierSource = getter
 }
 
+//  The same seam in the other direction, which productsService keeps for categories:
+//  the directory is now a table read, so an order raised against the workspace has to
+//  be able to name a supplier that is actually on it. suppliersService hands its loader
+//  down at module load, so this module never imports the service that imports it.
+
+let supplierPrimer = null
+
+export function registerSupplierPrimer(loader) {
+  if (typeof loader === 'function') supplierPrimer = loader
+}
+
+/** Loads the supplier directory, when a module has said how. */
+export function primeSuppliers() {
+  return supplierPrimer ? supplierPrimer() : Promise.resolve(false)
+}
+
 function supplierRows() {
   return supplierSource() ?? []
 }
@@ -159,11 +183,41 @@ function findSupplier(name) {
  * time, so rewriting it would falsify the audit trail.
  *
  * Called by suppliersService on a rename and on a delete-with-reassignment.
+ *
+ * Against the table the rename half is already done: `purchases_supplier_per_business`
+ * is ON UPDATE CASCADE, so the workspace re-cites its own orders the moment the master
+ * row changes, and the UPDATE issued here simply matches nothing. The statement this
+ * function has to make real is the second case, where an order moves to a *different*
+ * supplier because the old row is being deleted — no cascade reaches that, and
+ * ON DELETE RESTRICT would refuse the deletion while any order still named them.
+ * The in-memory copy is re-titled either way, so the register agrees with the table
+ * without waiting for the next read.
  */
-export function retitleSupplier({ from, to, supplierId = null } = {}) {
+export async function retitleSupplier({ from, to, supplierId = null } = {}) {
   const needle = String(from ?? '').trim().toLowerCase()
   const target = String(to ?? '').trim()
   if (!needle || !target) return 0
+
+  // The spellings the register actually holds, because the column is matched exactly
+  // and a case-insensitive filter is not something PostgREST can express.
+  const cited = [
+    ...new Set(
+      rows
+        .filter((row) => String(row.supplier).trim().toLowerCase() === needle)
+        .map((row) => row.supplier),
+    ),
+  ]
+
+  if (isLive() && cited.length > 0) {
+    const { error } = await supabase
+      .from('purchases')
+      .update({ supplier: target })
+      .eq('business_id', getBusinessId())
+      .in('supplier', cited)
+    if (error)
+      throw new Error(`${from}'s orders could not be moved to ${target}: ${error.message}`)
+  }
+
   let refiled = 0
   rows = rows.map((row) => {
     if (String(row.supplier).trim().toLowerCase() !== needle) return row
@@ -460,6 +514,22 @@ export function validatePurchase(values = {}, { id = null } = {}) {
     errors.taxRate = 'Tax rate is a percentage between 0 and 100'
   if (values.place === 'ordered' && money.total <= 0)
     errors.lines = 'An order that is being placed needs a value'
+  // The table refuses a delivery promised before the order itself existed
+  // (purchases_lifecycle_is_coherent), and it is right to. A new order is raised
+  // today, so the earliest day it can promise is today; an order already on the
+  // register can still promise a day in the past, because that is what an overdue
+  // one looks like. Measured by day, not by instant: the form records a date, and
+  // the day the order was raised counts as promiseable.
+  if (hasValue(values.expected)) {
+    const promised = parseDate(values.expected)
+    const existing = id == null ? null : rows.find((row) => row.id === Number(id))
+    const raised = existing ? parseDate(existing.orderedAt) : null
+    if (!promised) errors.expected = 'Enter the day the goods are expected'
+    else if (raised && promised < startOfDay(raised))
+      errors.expected = `${existing.po} was raised on ${existing.ordered}, a delivery cannot be promised before it`
+    else if (!raised && promised < startOfDay(new Date()))
+      errors.expected = 'An order cannot promise a delivery date that has already passed'
+  }
   if (hasValue(values.amountPaid) && number(values.amountPaid) > money.total)
     errors.amountPaid = `The supplier cannot be paid more than the ${roundMoney(money.total)} owed`
   // A draft is not yet a bill, so it cannot be part-settled.
@@ -657,6 +727,260 @@ function validatePayment(values = {}, row) {
   return errors
 }
 
+// ---- PostgreSQL ----------------------------------------------------------
+//
+// The register is the table's. Each order is read from `purchases` with its
+// `purchase_items` in the same round trip, and every figure the page quotes is still
+// derived rather than stored: the goods state falls out of the three timestamps and
+// the line balances, the money state out of the payments, the units out of the
+// ledger. What the columns add over the demo register is that none of it is re-rolled
+// on load — an order raised last week is the same order this week, with the same
+// lines, the same deposit and the same name against it.
+
+/** 'demo' while mockData is behind the screen, 'supabase' once the table is. */
+let registerOrigin = 'demo'
+let registerSyncFailure = null
+let registerLoadedFor = null
+let registerLoading = null
+
+// PostgREST caps a response at the project's max-rows setting, 1000 by default.
+const PAGE_CEILING = 1000
+
+export function getRegisterOrigin() {
+  return registerOrigin
+}
+
+/** Why the register is demo data rather than the table, when it is. */
+export function getRegisterSyncFailure() {
+  return registerSyncFailure
+}
+
+/** True when the table — not mockData — is behind the screen. */
+function isLive() {
+  return registerOrigin === 'supabase' && Boolean(supabase)
+}
+
+function dbProblem(error, subject) {
+  return new Error(`${subject} was refused by the workspace: ${error.message}`)
+}
+
+/**
+ * numeric(14,2) arrives as a string over the REST interface, and a register that
+ * sums money cannot do it against text.
+ */
+const moneyNumber = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0)
+
+/**
+ * One purchase_items row, as a line of an order.
+ *
+ * `key` is the line's own id rather than a sequence number, because a receipt has to
+ * land against one row and an order may quote the same SKU twice at two prices. The
+ * product id is kept as the table holds it: when a SKU leaves the catalog,
+ * purchase_items.product_id is set null while the name and the sku stay as snapshot,
+ * so the order remains readable and receive_purchase() is the one to say which units
+ * cannot be put on a shelf.
+ */
+function fromDbPurchaseLine(item, product) {
+  const qty = Math.trunc(Number(item.qty_ordered) || 0)
+  const cost = roundMoney(item.unit_cost)
+  return {
+    key: `db-${item.id}`,
+    itemId: Number(item.id),
+    position: Number(item.position) || 0,
+    productId: item.product_id == null ? product?.id ?? null : Number(item.product_id),
+    sku: item.sku,
+    name: item.product_name,
+    category: item.category ?? '',
+    image: product?.image ?? '',
+    qty,
+    cost,
+    received: Math.trunc(Number(item.qty_received) || 0),
+    lineValue: roundMoney(qty * cost),
+  }
+}
+
+/**
+ * A purchases row and its lines, in the shape the register reads.
+ *
+ * Three things the demo history stores are recomputed here, because the table
+ * deliberately has no column for them:
+ *
+ *   `status` — cancelled_at set, placed_at null, or the line arithmetic in between;
+ *   the money state — from the payments, so a deposit booked weeks ago still counts;
+ *   `method` — the last payment's, not a field a form writes.
+ *
+ * `carriedReceived` is 0 and `moneyBaseline` is 'recorded' on every row, because the
+ * columns state their lines and their money: the two confessions the demo history
+ * needs — units counted at order level with no line to belong to, and payments that
+ * predate this module — have nothing to stand for against a table. `unreconciled` is
+ * still measured rather than assumed, so a row that ever states a total its lines
+ * refuse to add up to is still reported rather than quietly corrected.
+ */
+function fromDbPurchase(row, items) {
+  const catalog = getCatalog()
+  const byId = new Map(catalog.map((product) => [product.id, product]))
+  const bySku = new Map(catalog.map((product) => [String(product.sku).toUpperCase(), product]))
+  const lines = (items ?? [])
+    .slice()
+    .sort((a, b) => (Number(a.position) || 0) - (Number(b.position) || 0))
+    .map((item) =>
+      fromDbPurchaseLine(
+        item,
+        byId.get(Number(item.product_id)) ?? bySku.get(String(item.sku).toUpperCase()),
+      ),
+    )
+
+  const payments = Array.isArray(row.payments) ? row.payments : []
+  const receipts = Array.isArray(row.receipts) ? row.receipts : []
+  const orderedAt = parseDate(row.ordered_at)
+  const expectedAt = parseDate(row.expected_at)
+  const landedAt = parseDate(row.received_at)
+  const total = moneyNumber(row.total)
+  const money = poTotals({
+    lines,
+    freight: row.freight,
+    discount: row.discount,
+    taxRate: row.tax_rate,
+  })
+
+  return settle({
+    id: Number(row.id),
+    po: row.po,
+    businessId: row.business_id,
+    supplier: row.supplier,
+    supplierId: findSupplier(row.supplier)?.id ?? null,
+    lines,
+    subtotal: moneyNumber(row.subtotal),
+    discount: moneyNumber(row.discount),
+    freight: moneyNumber(row.freight),
+    taxRate: moneyNumber(row.tax_rate),
+    tax: moneyNumber(row.tax),
+    total,
+    reference: row.reference ?? '',
+    note: row.note ?? '',
+    ordered: orderedAt ? dayLabel(orderedAt) : '—',
+    orderedAt: orderedAt ? orderedAt.toISOString() : null,
+    expected: expectedAt ? dayLabel(expectedAt) : '—',
+    expectedAt: expectedAt ? expectedAt.toISOString() : null,
+    // The lifecycle, read back off the three timestamps that are the whole state.
+    status: row.cancelled_at ? 'cancelled' : row.placed_at == null ? 'draft' : 'ordered',
+    method: payments.at(-1)?.method ?? null,
+    payments: payments.map((entry) => ({ ...entry, amount: moneyNumber(entry.amount) })),
+    receipts,
+    movementRefs: row.movement_refs ?? [],
+    carriedReceived: 0,
+    carriedPaid: 0,
+    moneyBaseline: 'recorded',
+    claimedStatus: null,
+    // Every unit the table counts as received was raised by receive_purchase(), which
+    // writes the ledger entry and the line balance together, so the trail exists.
+    audited: true,
+    recordedBy: row.recorded_by ?? '',
+    placedBy: row.placed_by ?? '',
+    receivedAt: row.received_at ?? null,
+    receivedLabel: landedAt ? dayLabel(landedAt) : '',
+    cancelledAt: row.cancelled_at ?? null,
+    cancelReason: row.cancel_reason ?? '',
+    unreconciled: roundMoney(total - money.total),
+  })
+}
+
+async function loadFromDb(businessId) {
+  // One request, not two: purchase_items has no business_id of its own by design, so
+  // its policy decides who may read a line by asking which order it belongs to.
+  // Embedding keeps that answer the database's rather than a filter assembled here.
+  const { data, error } = await supabase
+    .from('purchases')
+    .select('*, purchase_items(*)')
+    .eq('business_id', businessId)
+    .order('ordered_at', { ascending: false })
+  if (error) return { message: error.message }
+
+  const loaded = (data ?? []).map((row) => fromDbPurchase(row, row.purchase_items))
+  return {
+    rows: loaded.sort(newestFirst),
+    warning:
+      loaded.length === PAGE_CEILING
+        ? `The purchase register hit the ${PAGE_CEILING}-order read ceiling, so what the page shows is partial.`
+        : null,
+  }
+}
+
+/**
+ * Points the module at this workspace's orders, once per business — memoised on the
+ * business id and on an in-flight promise, the same shape as ensureCatalog(), because
+ * the suppliers, reports, dashboard and purchase pages all read the same register.
+ *
+ * A workspace with no orders is shown as empty rather than falling back to the seed.
+ * An over-restrictive policy returns zero rows with no error, which is the same shape
+ * as a business that has not bought anything yet, and the two are worth telling apart.
+ */
+export function ensurePurchases() {
+  if (!isSupabaseConfigured || !supabase) return Promise.resolve(false)
+  const id = getBusinessId()
+  if (!id) return Promise.resolve(false)
+  if (registerLoadedFor === id) return Promise.resolve(true)
+  if (registerLoading) return registerLoading
+
+  registerLoading = loadFromDb(id)
+    .then((result) => {
+      if (!result) {
+        registerSyncFailure = 'The purchase register could not be read.'
+        return false
+      }
+      if (result.message) {
+        registerSyncFailure = result.message
+        return false
+      }
+      rows = result.rows
+      // The counters have to clear the highest id the table handed out, or the next
+      // local row is created with an id something already has. Receipt and payment
+      // ids are per order in the jsonb, so this only keeps the demo counters out of
+      // their way rather than predicting them.
+      purchaseSequence = Math.max(0, ...rows.map((row) => row.id ?? 0)) + 1
+      receiptSequence = Math.max(
+        receiptSequence,
+        0,
+        ...rows.flatMap((row) => row.receipts ?? []).map((event) => Number(event.id) || 0),
+      )
+      paymentSequence = Math.max(
+        paymentSequence,
+        0,
+        ...rows.flatMap((row) => row.payments ?? []).map((entry) => Number(entry.id) || 0),
+      )
+      registerOrigin = 'supabase'
+      registerLoadedFor = id
+      registerSyncFailure = result.warning ?? null
+      return true
+    })
+    .finally(() => {
+      registerLoading = null
+    })
+
+  return registerLoading
+}
+
+/** Drops the guess and reads the register off the table again. */
+export function resyncPurchases() {
+  registerLoadedFor = null
+  registerLoading = null
+  return ensurePurchases()
+}
+
+/**
+ * The register is reading this workspace's orders, so a write that only lands in this
+ * browser would vanish on reload. Until a write moves over, it is refused in words
+ * instead of half-happening — and a booked delivery is the worst case of that, because
+ * the units would rise on the live shelf through productsService while the receipt
+ * explaining them stayed here, and the next read would deny they ever arrived.
+ */
+const LIVE_WRITE_PENDING =
+  'The purchase register is reading this workspace, and this write still lands in the browser only. It has not moved to the table yet, so nothing was changed.'
+
+function refuseLiveWrite() {
+  if (isLive()) throw new Error(LIVE_WRITE_PENDING)
+}
+
 // ---- Writes --------------------------------------------------------------
 
 /** The row behind an id, or null. */
@@ -718,6 +1042,7 @@ const resolveProduct = (line, byId, bySku) =>
 export function createPurchase(input = {}) {
   return write(() => {
     requireBusiness()
+    refuseLiveWrite()
     const errors = validatePurchase(input)
     if (Object.keys(errors).length > 0) throw new PurchaseValidationError(errors)
 
@@ -810,6 +1135,7 @@ export function createPurchase(input = {}) {
 export function placePurchase(id) {
   return write(() => {
     requireBusiness()
+    refuseLiveWrite()
     const row = requirePurchase(id)
     if (row.status !== 'draft')
       throw new PurchaseValidationError(
@@ -842,6 +1168,7 @@ export function placePurchase(id) {
 export function updatePurchase(id, input = {}) {
   return write(() => {
     requireBusiness()
+    refuseLiveWrite()
     const row = requirePurchase(id)
     const errors = validatePurchase(input, { id })
     if (Object.keys(errors).length > 0) throw new PurchaseValidationError(errors)
@@ -914,6 +1241,7 @@ export function updatePurchase(id, input = {}) {
 export function receivePurchase(id, input = {}) {
   return write(() => {
     requireBusiness()
+    refuseLiveWrite()
     const row = requirePurchase(id)
     const errors = validateReceipt(row, input)
     if (Object.keys(errors).length > 0)
@@ -1011,6 +1339,7 @@ export function receivePurchase(id, input = {}) {
 export function recordPayment(id, { amount, method, note, reference } = {}) {
   return write(() => {
     requireBusiness()
+    refuseLiveWrite()
     const row = requirePurchase(id)
     const errors = validatePayment({ amount, method, reference }, row)
     if (Object.keys(errors).length > 0)
@@ -1049,6 +1378,7 @@ export function recordPayment(id, { amount, method, note, reference } = {}) {
 export function cancelPurchase(id, { reason } = {}) {
   return write(() => {
     requireBusiness()
+    refuseLiveWrite()
     const row = requirePurchase(id)
     if (row.status === 'cancelled')
       throw new PurchaseValidationError({ status: `${row.po} is already cancelled` }, 'Nothing changed')
@@ -1200,6 +1530,10 @@ export function supplierBySku() {
  */
 export async function fetchPurchases() {
   await ensureCatalog()
+  // The picker names suppliers the order lines are validated against, and an order
+  // row read off the table can only cite a name the workspace's directory holds.
+  await primeSuppliers()
+  await ensurePurchases()
   const catalog = getCatalog()
   return read({
     rows: rows.map(snapshot),
@@ -1215,8 +1549,15 @@ export async function fetchPurchases() {
     ranges: DATE_RANGES,
     me: getCurrentUser()?.name ?? '',
     business: getCurrentBusiness()?.name ?? null,
-    // The next number the register will hand out, so the form can show it before saving.
+    // A preview of the number the register would hand out, so the form can show one
+    // before saving. Against the table the workspace draws the real PO from next_po()
+    // when the order is raised, which is what keeps two buyers off the same number.
     nextPo: nextPo(),
+    // The convention the Products, Categories and Supplier pages keep: the screen says
+    // which register it is measuring, and says so out loud when the read failed.
+    source: registerOrigin,
+    persistedIn: isSupabaseConfigured ? 'PostgreSQL' : 'this browser',
+    syncFailure: registerSyncFailure,
   })
 }
 
