@@ -1,10 +1,11 @@
-import { matchPath, useLocation, useNavigate } from 'react-router-dom'
-import { Compass, ShieldOff, UserRoundX } from 'lucide-react'
+import { matchPath, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { Compass, Loader2, ShieldOff, UserRoundX } from 'lucide-react'
 
 import { Button } from '@/components/common'
 import { navigation, openRoutes } from '@/config/navigation'
 import { useActor } from '@/hooks/useActor'
-import { getAuthIdentity, getCurrentUser } from '@/services/sessionService'
+import { useSession } from '@/hooks/useSession'
+import { getAuthIdentity, getCurrentUser, signOut } from '@/services/sessionService'
 import { ROLE_LIST, permissionLabel, rolePermissions } from '@/utils/team'
 
 //  Which nav entry is answering this URL, so its declared requirement applies. 
@@ -39,12 +40,57 @@ export default function ProtectedRoute({ children, require = null }) {
   const location = useLocation()
   const navigate = useNavigate()
   const { businessId, actor, may } = useActor()
+  const session = useSession()
 
   const entry = routeFor(location.pathname)
   const needed = require ?? entry?.requires ?? null
   const staysOpen = openRoutes.includes(location.pathname)
   const go = (to) => () => navigate(to)
   const businessName = getCurrentUser()?.business?.name ?? businessId
+
+  if (session.status === 'anonymous') {
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />
+  }
+
+  // The tenant read is a round trip. Showing a refusal during it would be wrong twice
+  // over: nothing has been denied, and the roster screen would flash for every reload.
+  if (session.status === 'resolving') {
+    return (
+      <div className="flex min-h-[60vh] items-center justify-center gap-3 text-sm text-mute">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        Checking this account against the workspace roster…
+      </div>
+    )
+  }
+
+  // Signed in, and the roster answered `invited`, `suspended`, `expired`, `revoked` or
+  // nothing at all. Distinct from the no-business case below: here the credentials worked,
+  // so the honest message names the membership rather than the session.
+  if (session.status === 'refused') {
+    return (
+      <Blocked
+        icon={UserRoundX}
+        title="Your account is valid. This workspace has no active row for it."
+        leads={
+          <Button variant="secondary" size="sm" onClick={() => signOut()}>
+            Sign in as somebody else
+          </Button>
+        }
+      >
+        <p>
+          {session.error ??
+            'No membership row on any workspace answers to the address in this session.'}{' '}
+          Access is read from that row, so an account without one reaches no register, no
+          figure and no write — which is the same answer the row level policies give to a
+          request that never passed through this screen.
+        </p>
+        <p>
+          Somebody holding the Owner or Administrator role adds the address from the team
+          roster. Until then this is not a page that failed to load.
+        </p>
+      </Blocked>
+    )
+  }
 
   if (!businessId) {
     return (
@@ -60,9 +106,9 @@ export default function ProtectedRoute({ children, require = null }) {
         </p>
         <p>
           With Supabase connected, attaching happens by signing in: the membership row your account
-          holds decides which business is yours. There is no sign-in screen in this build yet, so
-          without a project configured the demo session carries the workspace from
-          <span className="text-ink"> src/data/mockData.js</span>.
+          holds decides which business is yours. This session carries the workspace from
+          <span className="text-ink"> src/data/mockData.js</span> instead, which means no project
+          is attached to the build.
         </p>
       </Blocked>
     )

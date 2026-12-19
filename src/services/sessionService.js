@@ -13,6 +13,7 @@ import { currentUser } from '@/data/mockData'
 import { CURRENCY_CODE, LOCALE } from '@/config/constants'
 import { isSupabaseConfigured, supabase } from '@/lib/supabase'
 import { registerWorkspaceFormat } from '@/utils/format'
+import { createEmitter } from '@/utils/emitter'
 
 /** Thrown when a write is attempted with no business context to file it under. */
 export class NoBusinessError extends Error {
@@ -23,18 +24,22 @@ export class NoBusinessError extends Error {
 }
 
 // ---- The auth seam -------------------------------------------------------
+let snapshot = {
+  status: isSupabaseConfigured ? 'anonymous' : 'demo',
+  identity: null,
+  business: null,
+  membership: null,
+  capabilities: [],
+  error: null,
+}
 
-/**
- * When a Supabase project is connected, the auth session — not the demo object — says
- * who is asking. `teamService` matches a membership row on this address and the
- * migration answers the same question with `auth.jwt() ->> 'email'`, so the client and
- * PostgreSQL decide from one identity rather than two.
- *
- * Nothing is authorized from here. The row level security policy is the authority; this
- * only decides which roster row the interface highlights as "you", which is exactly the
- * thing a fake `currentUser.role` in display data must never be trusted to decide.
- */
-let authIdentity = null
+const sessionChanged = createEmitter({ label: 'session listener' })
+
+function publish(patch) {
+  snapshot = { ...snapshot, ...patch }
+  sessionChanged.emit(snapshot)
+  return snapshot
+}
 
 function readIdentity(session) {
   const user = session?.user
@@ -43,18 +48,102 @@ function readIdentity(session) {
   return { userId: String(user.id), email: email || null }
 }
 
+async function resolveTenant() {
+  if (!isSupabaseConfigured || !supabase) {
+    return publish({ status: 'demo', identity: null, business: null, membership: null, capabilities: [], error: null })
+  }
+  const identity = snapshot.identity
+  if (!identity?.userId) {
+    return publish({ status: 'anonymous', business: null, membership: null, capabilities: [], error: null })
+  }
+
+  publish({ status: 'resolving', business: null, membership: null, capabilities: [], error: null })
+
+  const { data, error } = await supabase
+    .from('business_members')
+    .select(
+      'id, business_id, email, full_name, role, status, grants, restrictions, created_at,' +
+        ' businesses ( id, name, plan, currency, locale, time_zone, date_format, logo )',
+    )
+    .eq('user_id', identity.userId)
+    .order('created_at', { ascending: true })
+
+  if (error) {
+    return publish({ status: 'refused', error: error.message })
+  }
+
+  // A linked row is preferred, and among linked rows an active one. An address holding
+  // both a revoked invitation and a live membership must not be read as the revoked one.
+  const rows = data ?? []
+  const row = rows.find((r) => r.status === 'active') ?? rows[0] ?? null
+
+  if (!row) {
+    return publish({
+      status: 'refused',
+      error: 'No workspace has added this address to its roster yet.',
+    })
+  }
+  if (row.status !== 'active') {
+    return publish({
+      status: 'refused',
+      membership: shapeMembership(row),
+      error: `This membership is ${row.status}, not active.`,
+    })
+  }
+
+  const { data: granted, error: permsError } = await supabase.rpc('member_permissions', {
+    p_business: row.business_id,
+  })
+
+  return publish({
+    status: 'active',
+    business: shapeBusiness(row),
+    membership: shapeMembership(row),
+    capabilities: permsError ? [] : granted ?? [],
+    error: permsError?.message ?? null,
+  })
+}
+
+const shapeBusiness = (row) =>
+  row.businesses
+    ? {
+        id: row.businesses.id ?? row.business_id,
+        name: row.businesses.name ?? null,
+        plan: row.businesses.plan ?? null,
+        currency: row.businesses.currency ?? null,
+        locale: row.businesses.locale ?? null,
+        timeZone: row.businesses.time_zone ?? null,
+        dateFormat: row.businesses.date_format ?? 'll',
+        logo: row.businesses.logo ?? null,
+      }
+    : { id: row.business_id, name: row.business_id, plan: null, currency: null, locale: null, timeZone: null, dateFormat: 'll', logo: null }
+
+const shapeMembership = (row) => ({
+  id: row.id,
+  businessId: row.business_id,
+  email: row.email,
+  fullName: row.full_name,
+  role: row.role,
+  status: row.status,
+  grants: row.grants ?? [],
+  restrictions: row.restrictions ?? [],
+})
+
 if (isSupabaseConfigured && supabase) {
   try {
     supabase.auth
       .getSession()
       .then(({ data }) => {
-        authIdentity = readIdentity(data?.session)
+        publish({ identity: readIdentity(data?.session) })
+        return resolveTenant()
       })
       .catch((error) => {
         if (import.meta.env.DEV) console.warn('[WAREVO] the auth session could not be read', error)
+        publish({ status: 'refused', error: error?.message ?? String(error) })
       })
     supabase.auth.onAuthStateChange((_event, session) => {
-      authIdentity = readIdentity(session)
+      publish({ identity: readIdentity(session) })
+      resolveTenant()
     })
   } catch (error) {
     if (import.meta.env.DEV) console.warn('[WAREVO] the auth listener could not be attached', error)
@@ -63,39 +152,104 @@ if (isSupabaseConfigured && supabase) {
 
 /** The signed-in auth user's id and address, or null while running in demo mode. */
 export function getAuthIdentity() {
-  return authIdentity
+  return snapshot.identity
+}
+
+/** Everything the session currently knows, as one immutable read. */
+export function getSessionSnapshot() {
+  return snapshot
+}
+
+/** The session changed — signed in, out, or the tenant read landed. */
+export function onSessionChange(handler) {
+  return sessionChanged.subscribe(handler)
+}
+
+/** True while no project is attached, which is the only state mockData answers for. */
+export function isDemoMode() {
+  return snapshot.status === 'demo'
+}
+
+/** The live `business_members` row, or null in demo mode and before one is read. */
+export function getSessionMembership() {
+  return snapshot.membership
+}
+
+/** `member_permissions()`'s own answer for this session. */
+export function getSessionCapabilities() {
+  return snapshot.capabilities
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/** GoTrue is deliberately vague here; the roster is not, so neither is this. */
+function explainFailure(error) {
+  const code = String(error?.code ?? '')
+  const message = String(error?.message ?? '').toLowerCase()
+  if (code === 'email_not_confirmed' || message.includes('not confirmed')) {
+    return 'This address has not confirmed its invitation yet.'
+  }
+  if (message.includes('rate') || message.includes('too many')) {
+    return 'Too many attempts. Wait a minute before trying again.'
+  }
+  if (code === 'invalid_credentials' || message.includes('invalid login')) {
+    return 'That address and password do not match an account.'
+  }
+  return error?.message || 'Sign-in failed.'
+}
+
+/**
+ * Password sign-in. Returns `{ ok }` rather than throwing, because the caller is a form
+ * that has to render the reason either way.
+ */
+export async function signIn(email, password) {
+  if (!isSupabaseConfigured || !supabase) {
+    return { ok: false, message: 'This build has no Supabase project attached, so there is nothing to sign in to.' }
+  }
+  const address = String(email ?? '').trim().toLowerCase()
+  if (!address || !password) return { ok: false, message: 'Both an address and a password are needed.' }
+
+  const { error } = await supabase.auth.signInWithPassword({ email: address, password })
+  if (error) return { ok: false, message: explainFailure(error) }
+  return { ok: true }
+}
+
+export async function signOut() {
+  if (!isSupabaseConfigured || !supabase) return { ok: true, demo: true }
+  const { error } = await supabase.auth.signOut()
+  publish({ status: 'anonymous', identity: null, business: null, membership: null, capabilities: [], error: null })
+  return error ? { ok: false, message: explainFailure(error) } : { ok: true }
 }
 
 /** The signed-in user, for display only — never for authorization decisions. */
 export function getCurrentUser() {
   const account = getWorkspaceSettings()?.account
   const auth = getAuthIdentity()
-  if (!account && !auth) return currentUser
+  const member = snapshot.membership
+  if (!account && !auth && !member) return currentUser
   // Only the display fields an account may carry; identity and tenant stay the
   // session's, so a saved name cannot become a way of claiming another business.
+  const name = member?.fullName || account?.name || currentUser.name
   return {
     ...currentUser,
-    name: account?.name || currentUser.name,
-    initials: account?.initials || currentUser.initials,
+    name,
+    initials: initialsOf(name, account?.initials),
     // An auth address outranks a typed one: it is the only address the database agrees
     // to have verified. In demo mode there is none, so the stored account answers.
-    email: auth?.email ?? account?.email ?? null,
+    email: auth?.email ?? member?.email ?? account?.email ?? null,
     phone: account?.phone ?? null,
     title: account?.title ?? null,
   }
 }
 
-// ---- The settings seam ---------------------------------------------------
+/** Two letters for the avatar. A chosen mark wins; otherwise the name supplies it. */
+function initialsOf(name, stored) {
+  if (stored) return stored
+  const parts = String(name ?? '').trim().split(/\s+/).filter(Boolean)
+  if (!parts.length) return '?'
+  return (parts[0][0] + (parts[1]?.[0] ?? '')).toUpperCase()
+}
 
-/**
- * `settingsService` publishes its stored workspace profile in here at module
- * load, as a getter rather than a snapshot, so a currency or a time zone saved
- * on the Settings page is answered by every service on its next read.
- *
- * The direction is deliberate: settings imports session, never the other way.
- * Session stays the leaf that only answers *who*, and knows nothing about how a
- * profile is stored or validated — the same shape as `registerCategorySource`.
- */
 let workspaceSettings = null
 
 export function registerWorkspaceSettings(getter) {
@@ -118,7 +272,11 @@ export function getWorkspaceSettings() {
  * instead of writing an orphan row.
  */
 export function getCurrentBusiness() {
-  return currentUser?.business ?? null
+  // Demo mode is the only state where mockData still names a tenant. Once a project is
+  // attached the roster decides, and a session with no active row has no business — even
+  // when the roster row exists but reads `invited` or `suspended`.
+  if (!isSupabaseConfigured) return currentUser?.business ?? null
+  return snapshot.status === 'active' ? snapshot.business : null
 }
 
 export function getBusinessId() {

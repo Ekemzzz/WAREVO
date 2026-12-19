@@ -23,7 +23,14 @@
 
 import { teamMembers as seedMembers } from '@/data/mockData'
 import { isSupabaseConfigured, supabase } from '@/lib/supabase'
-import { getBusinessId, getCurrentUser, requireBusiness } from '@/services/sessionService'
+import {
+  getBusinessId,
+  getCurrentUser,
+  getSessionCapabilities,
+  getSessionMembership,
+  getSessionSnapshot,
+  requireBusiness,
+} from '@/services/sessionService'
 import { createEmitter } from '@/utils/emitter'
 import { EMAIL_PATTERN } from '@/utils/settings'
 import {
@@ -203,6 +210,37 @@ function visible() {
 
 /** The actor's own membership row, or null when the roster does not know them. */
 export function getActor() {
+  // A signed-in session's own row outranks the demo roster, and it is the row the database
+  // chose to return under row level security rather than one this module matched on a string.
+  // `capabilities` comes from `member_permissions()` — the same function the policies call —
+  // so the interface cannot claim a reach that PostgreSQL would refuse. Deriving it here from
+  // the JavaScript role table would be a second answer to one question, and the two would
+  // drift the first time a bundle changed.
+  if (getSessionSnapshot().status === 'active') {
+    const live = getSessionMembership()
+    if (live) {
+      return {
+        id: live.id,
+        businessId: live.businessId,
+        userId: null,
+        name: live.fullName,
+        email: lower(live.email),
+        role: live.role,
+        status: live.status,
+        grants: live.grants,
+        restrictions: live.restrictions,
+        legacyRole: null,
+        invitedAt: null,
+        expiresAt: null,
+        lastActive: null,
+        note: null,
+        addedAt: null,
+        isSelf: true,
+        capabilities: getSessionCapabilities(),
+      }
+    }
+  }
+
   if (!ensureLoaded()) return null
   const email = sessionEmail()
   if (!email) return null
