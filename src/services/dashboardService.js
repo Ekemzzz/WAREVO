@@ -13,6 +13,7 @@
 import { LOW_STOCK_THRESHOLD, categoryColors, recentActivities } from '@/data/mockData'
 import { ensureCatalog, getCatalog, getLedger, getSaleRecords } from '@/services/productsService'
 import { ensurePurchases, getPurchases, supplierBySku } from '@/services/purchasesService'
+import { ensureSales } from '@/services/salesService'
 import { parseDate, startOfDay } from '@/utils/date'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -382,6 +383,9 @@ export async function fetchDashboardSnapshot(rangeValue = '30') {
   // The bought tile, the awaiting-delivery list and the "who supplies this SKU" hint on
   // the low-stock card all read the register, which is a table read as well.
   await ensurePurchases()
+  // Today's revenue, the sales trend and the best-seller card read the invoices through
+  // productsService, which holds whichever register this module last pointed it at.
+  await ensureSales()
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {
