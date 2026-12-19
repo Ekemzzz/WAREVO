@@ -27,7 +27,7 @@
 // owner is still accounted for rather than silently counted.
 // ---------------------------------------------------------------------------
 
-import { getCategories } from '@/services/categoriesService'
+import { ensureCategories, getCategories } from '@/services/categoriesService'
 import { ensureCatalog, getCatalog, getLedger, summarizeProducts, stockThreshold } from '@/services/productsService'
 import { getPurchases, summarizePurchases } from '@/services/purchasesService'
 import { getSales, summarizeSales } from '@/services/salesService'
@@ -1182,6 +1182,9 @@ function buildLimits({ profile, period, sales, salesAll, purchases, purchaseAll,
 /** Async face of the same call — the page consumes this one. */
 export async function fetchReports(query = {}) {
   await ensureCatalog()
+  // The category donut and the per-category rows read this module's colors and
+  // facet, so the master has to be the table's before the figures are built.
+  await ensureCategories()
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {
