@@ -179,7 +179,9 @@ export function ReportDocument({ report }) {
           rows={sales.series}
           empty="Nothing was sold in this window."
         />
-        <div className="mt-3 grid grid-cols-2 gap-6">
+        {/* Stacks on a phone: two three-column tables squeezed into one row would
+            wrap every cell into vertical ribbons of text. */}
+        <div className="mt-3 grid grid-cols-1 gap-6 md:grid-cols-2">
           <Table
             cols={[
               { label: 'Channel', get: (row) => row.name },

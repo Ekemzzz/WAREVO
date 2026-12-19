@@ -96,7 +96,9 @@ export function OverviewSection({ report, onJump }) {
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-4 xl:grid-cols-3">
+      {/* [&>*]:min-w-0 lets the chart cards follow the column on a phone; without it a
+          grid item's minimum width pins itself to whatever the chart first drew. */}
+      <div className="grid gap-4 [&>*]:min-w-0 xl:grid-cols-3">
         <div className="xl:col-span-2">
           <ReportCard
             title="Registers At A Glance"
@@ -115,7 +117,9 @@ export function OverviewSection({ report, onJump }) {
 
       <GaugeCluster gauges={report.gauges} />
 
-      <div className="grid gap-4 xl:grid-cols-3">
+      {/* [&>*]:min-w-0 lets the chart cards follow the column on a phone; without it a
+          grid item's minimum width pins itself to whatever the chart first drew. */}
+      <div className="grid gap-4 [&>*]:min-w-0 xl:grid-cols-3">
         <div className="xl:col-span-2">
           <TreemapBlock
             nodes={report.inventory.treemap}
@@ -134,7 +138,9 @@ export function OverviewSection({ report, onJump }) {
         />
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-3">
+      {/* [&>*]:min-w-0 lets the chart cards follow the column on a phone; without it a
+          grid item's minimum width pins itself to whatever the chart first drew. */}
+      <div className="grid gap-4 [&>*]:min-w-0 xl:grid-cols-3">
         <div className="xl:col-span-2">
           <SalesTrendChart report={report} />
         </div>
@@ -147,7 +153,9 @@ export function OverviewSection({ report, onJump }) {
         />
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-3">
+      {/* [&>*]:min-w-0 lets the chart cards follow the column on a phone; without it a
+          grid item's minimum width pins itself to whatever the chart first drew. */}
+      <div className="grid gap-4 [&>*]:min-w-0 xl:grid-cols-3">
         <div className="xl:col-span-2">
           <PurchaseTrendChart report={report} />
         </div>

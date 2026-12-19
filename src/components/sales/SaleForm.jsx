@@ -234,7 +234,8 @@ export function SaleForm({
       {/* Money */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-[1fr_auto]">
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
+          {/* One column on a phone: two number boxes side by side leave no room for their labels. */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Input
               label="Discount"
               type="number"

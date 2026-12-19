@@ -10,7 +10,12 @@ export default function PageContainer() {
   const location = useLocation()
 
   return (
-    <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8">
+    // min-w-0 is what keeps this column honest. A flex item refuses to shrink below its
+    // widest content by default, so one element drawn wide on the desktop — a chart that
+    // measured a 1400px row, a table that was given a minimum width — used to stretch
+    // every heading, button and card on a phone to that same width. This clamp makes the
+    // column follow the viewport, and anything wider than it overflows on its own.
+    <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-8">
       <ProtectedRoute>
         <AnimatePresence mode="wait">
           <motion.div
