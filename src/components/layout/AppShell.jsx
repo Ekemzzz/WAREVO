@@ -22,8 +22,11 @@ export default function AppShell() {
         onClose={() => setMobileNavOpen(false)}
       />
 
+      {/* overflow-x-clip, not hidden: a wide paint can never make the document scroll
+          sideways, while clip creates no scroll container — so the sticky topbar keeps
+          sticking and fixed dialogs and the mobile drawer are not clipped. */}
       <div
-        className={`flex min-h-screen flex-col bg-surface transition-[padding] duration-300 ${
+        className={`flex min-h-screen flex-col overflow-x-clip bg-surface transition-[padding] duration-300 ${
           collapsed ? 'lg:pl-[76px]' : 'lg:pl-64'
         }`}
       >
