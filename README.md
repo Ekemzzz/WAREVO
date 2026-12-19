@@ -1222,10 +1222,17 @@ under its own module.
 `sessionService` takes only the auth identity off the same client (and `settingsService`
 writes an account change through `auth.updateUser`).
 The purchase register is read from `purchases` and `purchase_items` — orders, lines,
-receipt events and payments, derived status and no stored one — but a write there that has
-no door yet is refused in words rather than filed in this browser only, so a live order
-cannot be half-moved. Every other service still answers from demo records and the
-browser's own storage until its step lands — Sales is the register left, along with the
-sales-side figures the Dashboard and Reports pages measure from it. Where Supabase is not configured the same
+receipt events and payments, derived status and no stored one — and every act on it goes
+through a door the workspace owns: `raise_purchase(...)`, `place_purchase(...)`,
+`update_purchase(...)`, `receive_purchase(...)`, `record_purchase_payment(...)` and
+`cancel_purchase(...)`, filed in `20261219200000_purchase_write_doors.sql` and
+`20261219220000_purchase_write_doors_two.sql`. Not one of them writes a status or a
+quantity: the lifecycle is three timestamps plus the line balances, the money is
+recomputed from the lines rather than typed in, and a placed order's lines are history —
+the edit dialog shows them read-only because the table refuses an edit that re-cuts them,
+and the demo register now refuses the same edit for the same reason. Every other service
+still answers from demo records and the browser's own storage until its step lands — Sales
+is the register left, along with the sales-side figures the Dashboard and Reports pages
+measure from it. Where Supabase is not configured the same
 call paths run in demo mode and the page says which store is answering, so no screen
 hides behind a connection it does not have.
