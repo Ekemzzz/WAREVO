@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 
 import {
+  AccessNote,
   Button,
   ConfirmDialog,
   EmptyState,
@@ -247,6 +248,17 @@ export default function ProductsPage() {
           </section>
 
           <section className="mt-6">
+            {/* Says so when the table refused the read, rather than letting the
+                demo rows stand in quietly behind a heading that implies otherwise. */}
+            {data.syncFailure && (
+              <div className="mb-4">
+                <AccessNote>
+                  {data.source === 'demo'
+                    ? `These are the demo rows, not the workspace's: ${data.syncFailure}`
+                    : data.syncFailure}
+                </AccessNote>
+              </div>
+            )}
             {rows.length === 0 ? (
               <EmptyState
                 icon={Boxes}
@@ -261,7 +273,7 @@ export default function ProductsPage() {
             ) : (
               <RecordTable
                 title="Product Catalog"
-                subtitle={`${formatNumber(summary.skus)} SKUs across ${summary.categories} categories`}
+                subtitle={`${formatNumber(summary.skus)} SKUs across ${summary.categories} categories · read from ${data.persistedIn}`}
                 columns={columns}
                 rows={rows}
                 selectable

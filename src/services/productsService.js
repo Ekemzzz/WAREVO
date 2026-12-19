@@ -658,7 +658,7 @@ export function postStockMovements(inputs = []) {
 // seed and mockData hold the same 28 SKUs, so identical numbers prove nothing
 // on their own.
 
-/** 'demo' while mockData is behind the screen, 'database' once the table is. */
+/** 'demo' while mockData is behind the screen, 'supabase' once the table is. */
 let catalogOrigin = 'demo'
 let syncFailure = null
 let loadedFor = null
@@ -805,7 +805,7 @@ export function ensureCatalog() {
       // next local row is created with an id something already has.
       sequence = Math.max(0, ...catalog.map((row) => row.id)) + 1
       movementSequence = Math.max(0, ...ledger.map((row) => row.id)) + 1
-      catalogOrigin = 'database'
+      catalogOrigin = 'supabase'
       loadedFor = id
       syncFailure = result.warning ?? null
       return true
@@ -838,6 +838,13 @@ export async function fetchProducts({ days = 30 } = {}) {
     },
     insights: deriveInsights(days, now),
     ledger: deriveLedger(4),
+    // The same convention the Team and Settings pages already keep: the screen
+    // states which register it is reading instead of leaving the reader to infer
+    // it from figures that look right either way, since the seed was generated
+    // from mockData and agrees with it to the cent.
+    persistedIn: isSupabaseConfigured ? 'PostgreSQL' : 'this browser',
+    source: catalogOrigin,
+    syncFailure,
   })
 }
 
