@@ -817,6 +817,217 @@ export function ensureCatalog() {
   return loading
 }
 
+// ---- Writes: PostgreSQL -------------------------------------------------
+//
+// These run through the two doors the database already has: an insert that never
+// carries a quantity, and post_stock_movement() for every figure that lands on
+// the shelf. No products.quantity is written with an UPDATE anywhere below, so
+// "an on-hand number has a dated, attributed reason behind it" stays a property
+// of the table rather than only of the demo register.
+
+/** True when the table — not mockData — is behind the screen. */
+function isLive() {
+  return catalogOrigin === 'supabase' && Boolean(supabase)
+}
+
+function dbProblem(error, subject) {
+  return new Error(`${subject} was refused by the workspace: ${error.message}`)
+}
+
+/**
+ * Editable product columns. `quantity` is absent on purpose and not optional
+ * either way: the column defaults to zero on insert, and guard_product_write()
+ * refuses an update that moves it from anything lacking stock.record. Letting a
+ * caller push a figure through here would put stock on the shelf with no ledger
+ * entry, which is the one thing this schema was built to make impossible.
+ */
+function toDbProduct(record) {
+  return {
+    sku: record.sku,
+    name: record.name,
+    variant: record.variant,
+    description: record.description,
+    category: record.category,
+    warehouse: record.warehouse,
+    reorder_point: record.reorderPoint ?? null,
+    cost_price: record.costPrice,
+    selling_price: record.sellingPrice,
+    image: record.image,
+  }
+}
+
+/**
+ * Calls post_stock_movement() and returns the movement as the app reads it.
+ *
+ * The function is security INVOKER, so it executes under row level security as
+ * the signed-in member: it can only reach this tenant's products, and it refuses
+ * anybody without the stock.record capability. Routing writes through it rather
+ * than issuing an UPDATE from here is what makes the policies apply to writes
+ * and not merely to reads.
+ */
+async function postMovementRpc(params, subject) {
+  const { data, error } = await supabase.rpc('post_stock_movement', params)
+  if (error) throw new Error(`${subject}: ${error.message}`)
+  return fromDbMovement(data)
+}
+
+async function createProductOnDb(input) {
+  const record = toRecord(input)
+  const { data, error } = await supabase
+    .from('products')
+    .insert({ business_id: getBusinessId(), ...toDbProduct(record) })
+    .select('*')
+    .single()
+  if (error) throw dbProblem(error, record.sku)
+
+  let row = fromDbProduct(data)
+  let entry = null
+
+  // Two statements, deliberately in this order. If the movement is refused the
+  // SKU is left at zero, which is a consistent shelf rather than a phantom one:
+  // the table says nothing the ledger does not, and the reason can be posted
+  // again from the movements page. The reverse order would have put units on the
+  // shelf with no row to explain them and no product to attach them to.
+  if (record.quantity > 0) {
+    entry = await postMovementRpc(
+      {
+        p_product_id: row.id,
+        p_type: 'in',
+        p_quantity: record.quantity,
+        p_reason: 'Opening balance, SKU added to the catalog',
+        p_location: record.warehouse,
+        p_is_system: true,
+      },
+      `${row.sku} was created at zero stock, but its opening balance of ${record.quantity} was refused`,
+    )
+    row = normalize({ ...row, quantity: entry.newQuantity })
+    movementSequence = Math.max(movementSequence, entry.id + 1)
+  }
+
+  catalog = [row, ...catalog]
+  // The identity comes from the database, so the local counter only has to stay
+  // clear of it rather than predict it.
+  sequence = Math.max(sequence, row.id + 1)
+
+  if (entry) announceStockMovement({ ...entry }, row)
+  return snapshot(row)
+}
+
+async function updateProductOnDb(existing, input) {
+  const businessId = existing.businessId ?? getBusinessId()
+  const payload = toDbProduct(toRecord(input))
+  // Stamped here rather than left to a trigger so the row's own updated_at and
+  // the figure the page shows cannot disagree about a write that half landed.
+  payload.updated_at = new Date().toISOString()
+
+  const { data, error } = await supabase
+    .from('products')
+    .update(payload)
+    .eq('id', existing.id)
+    .eq('business_id', businessId)
+    .select('*')
+    .single()
+  if (error) throw dbProblem(error, existing.sku)
+
+  const row = fromDbProduct(data)
+  catalog = catalog.map((item) => (item.id === row.id ? row : item))
+  return snapshot(row)
+}
+
+/**
+ * Writes stock off, then removes the row, one SKU at a time.
+ *
+ * The order is forced: post_stock_movement() locks the product, so once the row
+ * is gone the units would leave the valuation with nothing recording them. The
+ * movement outlives the product because stock_movements.product_id is
+ * on delete set null while sku and product_name are snapshots on the row — the
+ * ledger is history, and history does not get rewritten by a deletion.
+ *
+ * A SKU that fails either step is left in place and named in the report, rather
+ * than the batch being assumed to have gone through.
+ */
+async function deleteProductsOnDb(removed, reason) {
+  const gone = []
+  const posted = []
+  const failures = []
+
+  for (const row of removed) {
+    let entry = null
+    if (row.quantity > 0) {
+      try {
+        entry = await postMovementRpc(
+          {
+            p_product_id: row.id,
+            p_type: 'out',
+            p_quantity: row.quantity,
+            p_reason: reason,
+            p_location: row.warehouse,
+            p_is_system: true,
+          },
+          `${row.sku} could not be written off, so it was left in the catalog`,
+        )
+      } catch (error) {
+        failures.push(error.message)
+        continue
+      }
+    }
+
+    const { error } = await supabase
+      .from('products')
+      .delete()
+      .eq('id', row.id)
+      .eq('business_id', row.businessId ?? getBusinessId())
+    if (error) {
+      failures.push(`${row.sku} is still in the catalog: ${error.message}`)
+      continue
+    }
+
+    gone.push(row)
+    if (entry) posted.push(entry)
+  }
+
+  // Nothing landed but something was refused: that is a failure, not a report
+  // saying zero products were deleted as if that had been the plan.
+  if (gone.length === 0 && failures.length > 0) throw new Error(failures.join(' '))
+
+  const ids = new Set(gone.map((row) => row.id))
+  catalog = catalog.filter((row) => !ids.has(row.id))
+  ledger = ledger.map((row) => (ids.has(row.productId) ? { ...row, productId: null } : row))
+
+  let units = 0
+  posted.forEach((entry) => {
+    ledger = [entry, ...ledger]
+    movementSequence = Math.max(movementSequence, entry.id + 1)
+    units += Math.abs(entry.delta)
+    // The product argument is null because the row is gone, which is what the
+    // demo path does too: the alert fires off the movement, not off a catalog row.
+    announceStockMovement({ ...entry }, null)
+  })
+
+  return {
+    deleted: gone.length,
+    skus: gone.map((row) => row.sku),
+    writtenOff: units,
+    entries: posted.length,
+    failures,
+  }
+}
+
+async function moveProductsOnDb(from, target) {
+  const { data, error } = await supabase
+    .from('products')
+    .update({ category: target, updated_at: new Date().toISOString() })
+    .eq('category', from)
+    .eq('business_id', getBusinessId())
+    .select('*')
+  if (error) throw dbProblem(error, `Moving products to ${target}`)
+
+  const moved = (data ?? []).map(fromDbProduct)
+  const byId = new Map(moved.map((row) => [row.id, row]))
+  catalog = catalog.map((row) => byId.get(row.id) ?? row)
+  return { moved: moved.length, skus: moved.map((row) => row.sku) }
+}
+
 // ---- Reads ---------------------------------------------------------------
 
 /**
@@ -911,11 +1122,12 @@ export function deriveLedger(limit = 4, now = new Date()) {
 
 // ---- Writes --------------------------------------------------------------
 
-export function createProduct(input) {
-  return write(() => {
-    const errors = validateProduct(input)
-    if (Object.keys(errors).length > 0) throw new ProductValidationError(errors)
+export async function createProduct(input) {
+  const errors = validateProduct(input)
+  if (Object.keys(errors).length > 0) throw new ProductValidationError(errors)
+  if (isLive()) return createProductOnDb(input)
 
+  return write(() => {
     const now = new Date()
     const record = toRecord(input)
     const row = normalize({
@@ -941,25 +1153,29 @@ export function createProduct(input) {
   })
 }
 
-export function updateProduct(id, input) {
+export async function updateProduct(id, input) {
+  const existing = catalog.find((row) => row.id === id)
+  if (!existing) throw new Error('That product is no longer in the catalog')
+
+  const errors = validateProduct(input, { excludingId: id })
+  // Quantity is not an editable product field: it only moves through the
+  // ledger, so every change keeps a reason, a user and a timestamp. Refusing it
+  // here gives the form a field error; guard_product_write() gives the same
+  // refusal a second time on the way into the table.
+  const requested = Number(input.quantity)
+  if (
+    !errors.quantity &&
+    hasValue(input.quantity) &&
+    Number.isFinite(requested) &&
+    requested !== existing.quantity
+  ) {
+    errors.quantity = `On hand is ${existing.quantity}. Stock changes only through a recorded movement.`
+  }
+  if (Object.keys(errors).length > 0) throw new ProductValidationError(errors)
+
+  if (isLive()) return updateProductOnDb(existing, input)
+
   return write(() => {
-    const existing = catalog.find((row) => row.id === id)
-    if (!existing) throw new Error('That product is no longer in the catalog')
-
-    const errors = validateProduct(input, { excludingId: id })
-    // Quantity is not an editable product field: it only moves through the
-    // ledger, so every change keeps a reason, a user and a timestamp.
-    const requested = Number(input.quantity)
-    if (
-      !errors.quantity &&
-      hasValue(input.quantity) &&
-      Number.isFinite(requested) &&
-      requested !== existing.quantity
-    ) {
-      errors.quantity = `On hand is ${existing.quantity}. Stock changes only through a recorded movement.`
-    }
-    if (Object.keys(errors).length > 0) throw new ProductValidationError(errors)
-
     const record = toRecord(input)
     const row = normalize({
       ...existing,
@@ -975,9 +1191,15 @@ export function updateProduct(id, input) {
   })
 }
 
-export function deleteProducts(ids) {
+export async function deleteProducts(ids) {
+  const targets = new Set(ids)
+  if (isLive())
+    return deleteProductsOnDb(
+      catalog.filter((row) => targets.has(row.id)),
+      'Written off, SKU deleted from the catalog',
+    )
+
   return write(() => {
-    const targets = new Set(ids)
     const removed = catalog.filter((row) => targets.has(row.id))
     if (removed.length === 0) throw new Error('Those products have already been deleted')
     catalog = catalog.filter((row) => !targets.has(row.id))
@@ -1013,12 +1235,13 @@ export function countProductsByCategory(name) {
  * the "move products" deletion strategy, so a category can never leave products
  * pointing at a name that no longer exists.
  */
-export function moveProductsByCategory({ from, to }) {
-  return write(() => {
-    const target = String(to ?? '').trim()
-    if (!target) throw new Error('Choose the category to move products into')
-    if (target === from) throw new Error('Choose a different category')
+export async function moveProductsByCategory({ from, to }) {
+  const target = String(to ?? '').trim()
+  if (!target) throw new Error('Choose the category to move products into')
+  if (target === from) throw new Error('Choose a different category')
+  if (isLive()) return moveProductsOnDb(from, target)
 
+  return write(() => {
     const moved = catalog.filter((row) => row.category === from)
     const now = new Date()
     catalog = catalog.map((row) =>
@@ -1036,7 +1259,13 @@ export function moveProductsByCategory({ from, to }) {
 }
 
 /** Removes every product filed under `name` — the explicit deletion strategy. */
-export function deleteProductsByCategory(name) {
+export async function deleteProductsByCategory(name) {
+  if (isLive())
+    return deleteProductsOnDb(
+      catalog.filter((row) => row.category === name),
+      `Written off, category ${name} deleted with its products`,
+    )
+
   return write(() => {
     const removed = catalog.filter((row) => row.category === name)
     catalog = catalog.filter((row) => row.category !== name)

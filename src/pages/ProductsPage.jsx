@@ -165,9 +165,10 @@ export default function ProductsPage() {
           result.deleted > 1
             ? `${result.deleted} products deleted`
             : `${result.skus[0]} deleted`,
-        description:
-          result.writtenOff > 0
-            ? `${formatNumber(result.writtenOff)} units written off in the ledger. Demo write, Supabase persists both the rows and the entries.`
+        description: result.failures?.length
+          ? `Some rows stayed: ${result.failures.join(' ')}`
+          : result.writtenOff > 0
+            ? `${formatNumber(result.writtenOff)} units written off in the ledger, so the stock left with a reason instead of vanishing from the valuation.`
             : 'No stock was on hand, so no write-off entry was needed.',
         tone: 'warning',
       })

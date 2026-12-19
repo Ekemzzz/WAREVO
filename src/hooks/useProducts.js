@@ -5,6 +5,7 @@ import {
   deleteProducts,
   deriveLedger,
   fetchProducts,
+  getCatalog,
   updateProduct,
 } from '@/services/productsService'
 
@@ -88,7 +89,10 @@ export function useProducts() {
       setBusy(true)
       try {
         const result = await deleteProducts(ids)
-        patchRows((rows) => rows.filter((row) => !ids.includes(row.id)))
+        // A batch can be refused one SKU at a time — a write-off the ledger
+        // rejected leaves that row on the table — so the screen takes the catalog
+        // the service is actually holding rather than assuming all of them went.
+        patchRows(() => getCatalog())
         patchLedger()
         return result
       } finally {
