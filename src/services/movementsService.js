@@ -39,7 +39,6 @@ import {
 } from '@/utils/movements'
 
 const READ_LATENCY_MS = 500
-const WRITE_LATENCY_MS = 650
 
 export { MOVEMENT_TYPES, MOVEMENT_TYPE_LIST, DIRECTION_DOWN, DIRECTION_UP }
 
@@ -57,16 +56,9 @@ const snapshot = (row) => ({ ...row })
 const read = (value) =>
   new Promise((resolve) => setTimeout(() => resolve(value), READ_LATENCY_MS))
 
-const write = (produce) =>
-  new Promise((resolve, reject) => {
-    setTimeout(() => {
-      try {
-        resolve(produce())
-      } catch (error) {
-        reject(error)
-      }
-    }, WRITE_LATENCY_MS)
-  })
+// No simulated write delay: both writes below reach the ledger through
+// productsService, which either runs a real round trip to post_stock_movement()
+// or applies its own delay for the demo register.
 
 // ---- Options the form needs ---------------------------------------------
 
@@ -191,24 +183,22 @@ export function validateMovement(input, { rows = getCatalog() } = {}) {
  * write the row, and resolves with both so the page can report the new figure.
  * Rejects with `fields` when the entry is refused, exactly like a form error.
  */
-export function recordMovement(input) {
-  return write(() => {
-    requireBusiness()
-    const errors = validateMovement(input)
-    if (Object.keys(errors).length > 0) throw new MovementValidationError(errors)
+export async function recordMovement(input) {
+  requireBusiness()
+  const errors = validateMovement(input)
+  if (Object.keys(errors).length > 0) throw new MovementValidationError(errors)
 
-    const product = getCatalog().find((row) => row.id === Number(input.productId))
-    const { movement, product: updated } = postStockMovement({
-      ...input,
-      productId: product.id,
-      reference: input.reference,
-      user: input.user,
-    })
-    return {
-      movement: { ...snapshot(movement), locations: locationLabels(movement) },
-      product: projectMovementProduct(updated),
-    }
+  const product = getCatalog().find((row) => row.id === Number(input.productId))
+  const { movement, product: updated } = await postStockMovement({
+    ...input,
+    productId: product.id,
+    reference: input.reference,
+    user: input.user,
   })
+  return {
+    movement: { ...snapshot(movement), locations: locationLabels(movement) },
+    product: projectMovementProduct(updated),
+  }
 }
 
 /**
@@ -220,45 +210,43 @@ export function recordMovement(input) {
  * balance, a write-off), so the way to correct one is the catalog itself —
  * deleting the SKU writes its stock off, and re-adding it opens a fresh balance.
  */
-export function reverseMovement(id, { reason } = {}) {
-  return write(() => {
-    requireBusiness()
-    const row = findMovement(id)
-    if (!row) throw new Error('That movement is no longer in the ledger')
-    if (row.system)
-      throw new Error(
-        `${row.ref} was stamped by the catalog, so it is not reversed by hand. ${row.sku} is corrected in the Products page.`,
-      )
+export async function reverseMovement(id, { reason } = {}) {
+  requireBusiness()
+  const row = findMovement(id)
+  if (!row) throw new Error('That movement is no longer in the ledger')
+  if (row.system)
+    throw new Error(
+      `${row.ref} was stamped by the catalog, so it is not reversed by hand. ${row.sku} is corrected in the Products page.`,
+    )
 
-    const plan = reversalOf(row)
-    if (!plan) throw new Error(`${row.type} movements cannot be reversed`)
+  const plan = reversalOf(row)
+  if (!plan) throw new Error(`${row.type} movements cannot be reversed`)
 
-    const transfer = plan.swapLocations
-    // A seeded entry names its SKU but carries no productId, so an id lookup on its
-    // own cannot find the row the correction has to be posted against.
-    const product =
-      getCatalog().find((item) => item.id === row.productId) ??
-      getCatalog().find((item) => item.sku === row.sku)
-    if (!product)
-      throw new Error(
-        `${row.sku} is no longer in the catalog, so ${row.ref} cannot be reversed`,
-      )
+  const transfer = plan.swapLocations
+  // A seeded entry names its SKU but carries no productId, so an id lookup on its
+  // own cannot find the row the correction has to be posted against.
+  const product =
+    getCatalog().find((item) => item.id === row.productId) ??
+    getCatalog().find((item) => item.sku === row.sku)
+  if (!product)
+    throw new Error(
+      `${row.sku} is no longer in the catalog, so ${row.ref} cannot be reversed`,
+    )
 
-    const { movement } = postStockMovement({
-      type: plan.type,
-      productId: product.id,
-      quantity: row.quantity,
-      direction: plan.direction === 'neutral' ? null : plan.direction,
-      reason:
-        String(reason ?? '').trim() ||
-        `Reversal of ${row.ref}, the original entry stands in the ledger`,
-      fromLocation: transfer ? row.toLocation : null,
-      toLocation: transfer ? row.fromLocation : null,
-      reverses: row.ref,
-      user: getCurrentUser()?.name,
-    })
-    return snapshot(movement)
+  const { movement } = await postStockMovement({
+    type: plan.type,
+    productId: product.id,
+    quantity: row.quantity,
+    direction: plan.direction === 'neutral' ? null : plan.direction,
+    reason:
+      String(reason ?? '').trim() ||
+      `Reversal of ${row.ref}, the original entry stands in the ledger`,
+    fromLocation: transfer ? row.toLocation : null,
+    toLocation: transfer ? row.fromLocation : null,
+    reverses: row.ref,
+    user: getCurrentUser()?.name,
   })
+  return snapshot(movement)
 }
 
 // ---- Reads ---------------------------------------------------------------

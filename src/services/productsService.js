@@ -590,10 +590,15 @@ function applyStockMovement(plan) {
  * new balance in one step, then returns both. `toRecord`/`validateProduct` never
  * reach in here — an edit to a product's other fields cannot change stock.
  */
-export function postStockMovement(input) {
+export async function postStockMovement(input) {
   // An audit row has to be filed under a business or it is nobody's record.
   requireBusiness()
-  return applyStockMovement(planStockMovement(input))
+  // Planned here even for the database path: the rules are identical, and a
+  // refusal the form can point at a field is worth more than one that arrives
+  // as a server error. The balance itself is always the database's to settle.
+  const plan = planStockMovement(input)
+  if (isLive()) return postStockMovementOnDb(plan)
+  return write(() => applyStockMovement(plan))
 }
 
 /**
@@ -602,10 +607,12 @@ export function postStockMovement(input) {
  * line is planned against the balances the earlier lines left, so stock cannot be
  * promised twice, and no catalog row is touched until the whole order plans.
  *
- * This is the seam a PostgreSQL transaction replaces: one RPC that inserts the
- * sale, its lines and its `stock_movements` rows, and aborts on the first line
- * that will not fit. `recordSale` in salesService is written to map onto exactly
- * that single call.
+ * NOT yet pointed at the table, deliberately. The batch has no single RPC behind
+ * it, so posting it as N separate calls would land half an order when line three
+ * is refused — the exact failure this function exists to prevent. It moves to
+ * record_sale() / receive_purchase(), which do settle a whole order in one
+ * transaction, when sales and purchases are wired. Until then a dispatched order
+ * writes demo movements and nothing else, rather than a part-real ledger.
  *
  * Errors come back keyed `line-key.field` so the form can underline the exact
  * row of the order that the ledger refused.
@@ -1026,6 +1033,65 @@ async function moveProductsOnDb(from, target) {
   const byId = new Map(moved.map((row) => [row.id, row]))
   catalog = catalog.map((row) => byId.get(row.id) ?? row)
   return { moved: moved.length, skus: moved.map((row) => row.sku) }
+}
+
+/**
+ * Posts one movement through post_stock_movement().
+ *
+ * What comes back is the truth rather than what the plan predicted: the function
+ * locks the product, re-reads the balance under that lock and works out the delta
+ * itself, so two pages posting the same SKU at once are settled by the database
+ * instead of by whichever browser guessed first. The local register is rebuilt
+ * from the returned row, and the reference is generated server-side unless the
+ * counter wrote one by hand.
+ */
+async function postStockMovementOnDb(plan) {
+  const { movement, spec, product } = plan
+  const { data, error } = await supabase.rpc('post_stock_movement', {
+    p_product_id: product.id,
+    p_type: movement.type,
+    p_quantity: plan.quantity,
+    p_direction: movement.direction ?? null,
+    p_reason: plan.reason,
+    p_location: plan.location,
+    p_from_location: plan.fromLocation,
+    p_to_location: plan.toLocation,
+    p_reference: String(movement.reference ?? '').trim() || null,
+    p_reverses: movement.reverses ?? null,
+    p_is_system: Boolean(movement.system),
+  })
+  if (error)
+    throw new StockChangeError(
+      { quantity: error.message },
+      `The ledger refused the movement: ${error.message}`,
+    )
+
+  const entry = fromDbMovement(data)
+  ledger = [entry, ...ledger]
+  movementSequence = Math.max(movementSequence, entry.id + 1)
+
+  const now = new Date()
+  catalog = catalog.map((item) =>
+    item.id === product.id
+      ? normalize({
+          ...item,
+          quantity: entry.newQuantity,
+          warehouse: spec.moves ? plan.toLocation : item.warehouse,
+          modifiedTime: timeLabel(now),
+          modifiedDate: dayLabel(now),
+        })
+      : item,
+  )
+
+  const result = {
+    movement: { ...entry },
+    product: snapshot(catalog.find((item) => item.id === product.id)),
+  }
+  // Last, as always: the balance and the audit row are both on file before the
+  // alert subscribers hear about it, so a low-stock notice cannot quote a figure
+  // the shelf has not reached yet.
+  announceStockMovement(result.movement, result.product)
+  return result
 }
 
 // ---- Reads ---------------------------------------------------------------
