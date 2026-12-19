@@ -1202,11 +1202,22 @@ are the template for the rest.
 `mockData.js` is the seed those services start from now, not a table a page reads;
 Help & Support, the header's `GlobalSearch`, the Dashboard greeting and
 `components/common/Avatar` are what is left of the direct-import style.
-`src/lib/supabase.js` is queried by `notificationsService`, `settingsService` and
-`teamService` — the three domains with a schema behind them, in two migrations — while
+`src/lib/supabase.js` is queried by `notificationsService`, `settingsService`,
+`teamService`, `productsService`, `categoriesService` and `suppliersService` — the
+catalog, the stock ledger, the category master and the supplier directory are
+PostgreSQL tables now, scoped by the row-level policies in
+`20261219000000_core_inventory.sql` and filled with the demo rows by
+`20261219180000_seed_demo_catalog.sql`. On-hand is never written from the browser:
+every balance moves through `post_stock_movement()`, so a figure and the entry that
+explains it land together or not at all, and a category rename is filed by the
+foreign key (`ON UPDATE CASCADE`) rather than by a second UPDATE. Products reads the
+category master through the loader `categoriesService` hands it
+(`registerCategoryPrimer`), which keeps the dependency one-way while still letting
+Products offer a category that was added under Categories.
 `sessionService` takes only the auth identity off the same client (and `settingsService`
 writes an account change through `auth.updateUser`).
 Every other service still answers from demo records and the
-browser's own storage until its step lands. Where Supabase is not configured the same
+browser's own storage until its step lands — Sales, Purchases, and the Dashboard and
+Reports figures measured from those two registers. Where Supabase is not configured the same
 call paths run in demo mode and the page says which store is answering, so no screen
 hides behind a connection it does not have.
