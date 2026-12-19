@@ -12,7 +12,7 @@
 
 import { LOW_STOCK_THRESHOLD, categoryColors, recentActivities } from '@/data/mockData'
 import { ensureCatalog, getCatalog, getLedger, getSaleRecords } from '@/services/productsService'
-import { getPurchases, supplierBySku } from '@/services/purchasesService'
+import { ensurePurchases, getPurchases, supplierBySku } from '@/services/purchasesService'
 import { parseDate, startOfDay } from '@/utils/date'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -379,6 +379,9 @@ export async function fetchDashboardSnapshot(rangeValue = '30') {
   // The KPI tiles, the stock tiers and the category shares are all cut from the
   // catalog, so the snapshot waits for the table rather than describing demo rows.
   await ensureCatalog()
+  // The bought tile, the awaiting-delivery list and the "who supplies this SKU" hint on
+  // the low-stock card all read the register, which is a table read as well.
+  await ensurePurchases()
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {
