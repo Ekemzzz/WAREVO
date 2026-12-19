@@ -471,13 +471,16 @@ export default function SuppliersPage() {
             </div>
           )}
 
-          {/* Names the register the directory came from, and what the figures beside
-              it are still measured against: the seed agrees with mockData to the
-              unit, so an agreement is not evidence of anything. */}
+          {/* Names the register the directory came from, and the one the figures beside
+              it are measured against. Both are the workspace’s own now; the line stays
+              because an agreement between two seeds is not evidence of anything. */}
           <p className="mt-4 flex items-center gap-2 text-xs text-mute/70">
             <Database className="h-3.5 w-3.5 shrink-0 text-teal-soft" />
             {formatNumber(rows.length)} suppliers read from {data.persistedIn} · order counts,
-            spend and delivery figures are still measured from the demo purchase register
+            spend and delivery figures measured from{' '}
+            {data.registerOrigin === 'supabase'
+              ? 'this workspace’s purchase register'
+              : 'the demo purchase register'}
           </p>
 
           <div className="mt-4 flex flex-wrap items-center gap-2">

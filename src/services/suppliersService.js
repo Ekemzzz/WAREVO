@@ -15,9 +15,11 @@
 // under another business deliberately, so the scoping is demonstrated rather than
 // asserted.
 //
-// The dependency runs one way. purchasesService owns a `registerSupplierSource`
-// seam and never imports this file; `publish()` hands it the live rows, so an order
-// can name a supplier without the register knowing who keeps the directory. A
+// The dependency runs one way. purchasesService owns the `registerSupplierSource` and
+// `registerSupplierPrimer` seams and never imports this file: `publish()` hands it the
+// live rows and `ensureSuppliers` hands it the loader, so an order can name a supplier
+// without the register knowing who keeps the directory. The register is a table read now
+// too, so this module awaits `ensurePurchases()` before it counts anyone's orders. A
 // rename therefore has to travel back through `retitleSupplier`, and deleting one
 // is refused while any order still names them.
 // ---------------------------------------------------------------------------
@@ -28,8 +30,11 @@ import { ensureCategories, getCategories } from '@/services/categoriesService'
 import { ensureCatalog, getCatalog } from '@/services/productsService'
 import {
   daysLate,
+  ensurePurchases,
   getPurchases,
+  getRegisterOrigin,
   isOverdue,
+  registerSupplierPrimer,
   registerSupplierSource,
   retitleSupplier,
 } from '@/services/purchasesService'
@@ -343,6 +348,11 @@ function publish() {
 }
 
 publish()
+//  The purchase page reads the same master through a getter it is handed here, and it
+//  needs it loaded before its order form validates a supplier name — otherwise a
+//  supplier created in the table could not be ordered from until someone visited
+//  Suppliers first. Same arrangement productsService keeps for the category primer.
+registerSupplierPrimer(ensureSuppliers)
 
 // ---- Validation ----------------------------------------------------------
 
@@ -577,10 +587,13 @@ export function purchaseHistory(id) {
  */
 export async function fetchSuppliers() {
   // Supplied-product counts and the categories a supplier stocks are read off the
-  // catalog and the category master, both of which are now the table's.
+  // catalog and the category master, both of which are now the table's. So is the
+  // register now: every order count, spend figure and delivery score below is measured
+  // from the same rows the Purchases page lists.
   await ensureCatalog()
   await ensureCategories()
   await ensureSuppliers()
+  await ensurePurchases()
   const orders = getPurchases()
   const rows = figuresFor(ownedRows(), { orders })
   const categories = getCategories()
@@ -599,9 +612,11 @@ export async function fetchSuppliers() {
     // another business was never in the list to be filtered out.
     scopedOut: master.length - ownedRows().length,
     // The same convention the Products and Categories pages keep: the screen says
-    // which directory it is reading. The order figures behind every count here are
-    // still the demo purchase register, and the page says so in the same note.
+    // which directory it is reading. The counts beside each row are measured from the
+    // purchase register, so the page is told which register that was too — a directory
+    // read from the table next to demo order figures is worth naming out loud.
     source: suppliersOrigin,
+    registerOrigin: getRegisterOrigin(),
     persistedIn: isSupabaseConfigured ? 'PostgreSQL' : 'this browser',
     syncFailure: suppliersSyncFailure,
     facets: {
@@ -631,10 +646,10 @@ export async function fetchSuppliers() {
 
 // ---- PostgreSQL ----------------------------------------------------------
 //
-// The directory is the table's; every figure about a supplier stays measured. The
-// register's orders are still demo rows until the Purchases step, so what this
-// section replaces is the name, the contact details and the lifecycle — not the
-// spend, the on-time rate or the order counts, which have no column here at all.
+// The directory is the table's, and so — from the Purchases step on — are the orders the
+// figures below are measured from. What this section replaces is the name, the contact
+// details and the lifecycle; the spend, the on-time rate and the order counts have no
+// column here at all and are summed from the register on every read.
 
 /** 'demo' while mockData is behind the screen, 'supabase' once the table is. */
 let suppliersOrigin = 'demo'
@@ -843,10 +858,11 @@ export async function updateSupplier(id, input) {
   if (isLive()) {
     const row = await patchSupplierOnDb(existing, toDbSupplier(toRecord(input)))
     if (existing.name === row.name) return { ...figuresFor([row])[0], refiled: 0 }
-    // The table cascades the name onto its own purchase rows; the register the page
-    // measures is still the demo one, so the re-titling has to run here as well.
-    // Both are the same edit seen from two sides, not two edits.
-    const refiled = retitleSupplier({ from: existing.name, to: row.name, supplierId: row.id })
+    // The table cascades the name onto its own purchase rows; retitleSupplier issues the
+    // matching change against the rows this module is holding, so the register the page
+    // measures agrees with the table without waiting for the next read. Against a demo
+    // register that in-memory pass is the whole edit. Both are one edit, not two.
+    const refiled = await retitleSupplier({ from: existing.name, to: row.name, supplierId: row.id })
     return { ...figuresFor([row])[0], refiled, renamedTo: row.name, renamedFrom: existing.name }
   }
 
@@ -863,7 +879,7 @@ export async function updateSupplier(id, input) {
   })
 
   if (existing.name !== updated.name) {
-    const refiled = retitleSupplier({
+    const refiled = await retitleSupplier({
       from: existing.name,
       to: updated.name,
       supplierId: updated.id,
@@ -915,8 +931,8 @@ export async function setSupplierStatus(id, status) {
  * Against the table the same guard exists twice over: `purchases_supplier_per_business`
  * is ON DELETE RESTRICT, so the workspace refuses the row while any order still
  * names it. The application check runs first because it can put the refusal into
- * words the dialog already knows how to render — and because the register it counts
- * is still the demo one, it is the only guard with anything to protect today.
+ * words the dialog already knows how to render, and because the reassignment the user
+ * picked has to be applied to the register before the row goes.
  */
 export async function deleteSupplier(id, { strategy = STRATEGY_BLOCK, targetName = null } = {}) {
   const row = findOwned(id)
@@ -934,7 +950,7 @@ export async function deleteSupplier(id, { strategy = STRATEGY_BLOCK, targetName
         throw new SupplierValidationError({
           targetName: `${target.name} is ${target.status}, an inactive supplier cannot take over another's orders`,
         })
-      outcome.refiled = retitleSupplier({ from: row.name, to: target.name, supplierId: target.id })
+      outcome.refiled = await retitleSupplier({ from: row.name, to: target.name, supplierId: target.id })
       outcome.target = target.name
     } else {
       throw new SupplierInUseError(row.name, count)
