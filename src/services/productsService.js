@@ -105,6 +105,23 @@ export function registerCategorySource(getter) {
   if (typeof getter === 'function') categorySource = getter
 }
 
+//  A second seam, for the same reason in the other direction: the category master
+//  is now a table read, and a page that validates a SKU's category has to be
+//  reading this business's names rather than the ones mockData shipped with.
+//  categoriesService registers its loader here at module load, so this module never
+//  imports the module that imports it.
+
+let categoryPrimer = null
+
+export function registerCategoryPrimer(loader) {
+  if (typeof loader === 'function') categoryPrimer = loader
+}
+
+/** Loads the category master, when a module has said how. */
+export function primeCategories() {
+  return categoryPrimer ? categoryPrimer() : Promise.resolve(false)
+}
+
 /** Names the current business can file products under (active + still in use). */
 export function getCategoryNames() {
   return [...new Set(categorySource())]
@@ -824,7 +841,23 @@ export function ensureCatalog() {
   return loading
 }
 
-// ---- Writes: PostgreSQL -------------------------------------------------
+/**
+ * Drops the guess and reads the catalog off the table again.
+ *
+ * Needed when the database completes a write on its own: renaming a category is
+ * filed by `products_category_per_business`, which is ON UPDATE CASCADE, so the
+ * SKUs follow the new name in the table without an UPDATE ever leaving this
+ * browser. The in-memory catalog is a copy either way, so after such a write the
+ * copy is thrown away rather than patched by hand — one round trip and the page
+ * is holding what the table holds.
+ */
+export function resyncCatalog() {
+  loadedFor = null
+  loading = null
+  return ensureCatalog()
+}
+
+// ---- Writes: PostgreSQL --------------------------------------------------
 //
 // These run through the two doors the database already has: an insert that never
 // carries a quantity, and post_stock_movement() for every figure that lands on
@@ -1102,6 +1135,8 @@ async function postStockMovementOnDb(plan) {
  */
 export async function fetchProducts({ days = 30 } = {}) {
   await ensureCatalog()
+  // Facets and validation both ask the category master, which is the table's now.
+  await primeCategories()
   const now = new Date()
   const names = getCategoryNames()
   const inUse = [...new Set(catalog.map((row) => row.category))]
